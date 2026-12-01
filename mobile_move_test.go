@@ -104,7 +104,7 @@ func TestMobileChannelRenameStaysWithListedNativeID(t *testing.T) {
 			backup := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 			seedMobileMoveFixture(primary.fakeDAVDrive, "web", "/", false)
 			seedMobileMoveFixture(backup.fakeDAVDrive, "bound", "root", false)
-			d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+			d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 			source := listedMobileEntry(t, d, "/", "folder")
 			if !tc.directory {
 				source = listedMobileEntry(t, d, source.ID, "source.txt")
@@ -138,7 +138,7 @@ func TestMobileChannelRenameRejectsStaleOriginalParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 	original := listedMobileEntry(t, d, "/", "folder")
 	stale := listedMobileEntry(t, d, original.ID, "source.txt")
 	otherFolder := listedMobileEntry(t, d, "/", "other")
@@ -164,7 +164,7 @@ func TestMobileChannelRenameRejectsReplacedParentAtOriginalPath(t *testing.T) {
 	primary := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	backup := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	seedMobileMoveFixture(primary.fakeDAVDrive, "web", "/", false)
-	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 	folder := listedMobileEntry(t, d, "/", "folder")
 	stale := listedMobileEntry(t, d, folder.ID, "source.txt")
 	if err := primary.fakeDAVDrive.Move(t.Context(), davEntry{Item: Item{ID: "web-folder"}}, "", "relocated"); err != nil {
@@ -191,7 +191,7 @@ func TestMobileChannelRenameRejectsReplacedParentAtOriginalPath(t *testing.T) {
 func TestWebDAVMobileRenameRejectsChannelPathOutsideCachedDAVParent(t *testing.T) {
 	primary := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	seedMobileMoveFixture(primary.fakeDAVDrive, "web", "/", false)
-	drive := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}}, nodes: map[string]cloudChannelNode{}}
+	drive := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}}, nodes: map[string]cloudChannelNode{}}
 	mount := &davMount{Alias: "mobile", Root: "/", Provider: "mobile", Writable: true, drive: drive}
 	fs := &davFS{mounts: []*davMount{mount}}
 	const source = "/mobile/folder/source.txt"
@@ -220,7 +220,7 @@ func TestWebDAVMobileRenameRejectsChannelPathOutsideCachedDAVParent(t *testing.T
 func TestWebDAVMobileRenameInMountedSubdirectory(t *testing.T) {
 	primary := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	seedMobileMoveFixture(primary.fakeDAVDrive, "web", "/", false)
-	drive := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}}, nodes: map[string]cloudChannelNode{}}
+	drive := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}}, nodes: map[string]cloudChannelNode{}}
 	folder := listedMobileEntry(t, drive, "/", "folder")
 	mount := &davMount{Alias: "mobile", Root: folder.ID, Provider: "mobile", Writable: true, drive: drive}
 	fs := &davFS{mounts: []*davMount{mount}}
@@ -234,7 +234,7 @@ func TestMobileChannelListExactUsesListedDirectoryChannel(t *testing.T) {
 	backup := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	seedMobileMoveFixture(primary.fakeDAVDrive, "web", "/", false)
 	seedMobileMoveFixture(backup.fakeDAVDrive, "bound", "root", false)
-	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 	webFolder := listedMobileEntry(t, d, "/", "folder")
 	primary.listUnavailable.Store(true)
 	if entries, err := d.ListExact(t.Context(), webFolder.ID); err == nil {
@@ -260,7 +260,7 @@ func TestMobileChannelRemoveExactDoesNotReplayRejectedWrite(t *testing.T) {
 	backup := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	seedMobileMoveFixture(primary.fakeDAVDrive, "web", "/", false)
 	seedMobileMoveFixture(backup.fakeDAVDrive, "bound", "root", false)
-	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 	folder := listedMobileEntry(t, d, "/", "folder")
 	source := listedMobileEntry(t, d, folder.ID, "source.txt")
 	if err := d.RemoveExact(t.Context(), source); !errors.Is(err, rejected) || primary.removes.Load() != 1 || backup.removes.Load() != 0 {
@@ -275,7 +275,7 @@ func TestMobileChannelRemoveExactChecksCurrentETag(t *testing.T) {
 	primary := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	backup := &mobileMoveFixture{fakeDAVDrive: newFakeDAV(t)}
 	seedMobileMoveFixture(primary.fakeDAVDrive, "web", "/", false)
-	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+	d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 	folder := listedMobileEntry(t, d, "/", "folder")
 	primary.mu.Lock()
 	changed := primary.entries["web-folder"]
@@ -318,7 +318,7 @@ func TestWebDAVMobileSameDirectoryMutations(t *testing.T) {
 				}
 				mount := fs.mounts[0]
 				mount.Alias, mount.Root, mount.Provider = "mobile", "/", "mobile"
-				mount.drive = &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+				mount.drive = &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 
 				const src, dst = "/mobile/folder/source.txt", "/mobile/folder/target.txt"
 				wantDAV(t, server.URL, tc.method, src, "", tc.status, map[string]string{"Destination": "/dav" + dst})
@@ -387,7 +387,7 @@ func TestMobileChannelExplicitMoveUsesNativeParents(t *testing.T) {
 				c.drive.entries[id] = davEntry{Item: Item{ID: id, Name: "destination", Directory: true}}
 				c.drive.parents[id] = c.root
 			}
-			d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+			d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 			folder := listedMobileEntry(t, d, "/", "folder")
 			source := listedMobileEntry(t, d, folder.ID, "source.txt")
 			target := listedMobileEntry(t, d, "/", "destination")

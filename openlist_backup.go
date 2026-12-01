@@ -287,6 +287,9 @@ func (b *backupDAVDrive) List(ctx context.Context, parent string) ([]davEntry, e
 	return fallback, nil
 }
 func (b *backupDAVDrive) ReadRoutes(ctx context.Context, it davEntry) []readRoute {
+	if bound := cloudChannelFromContext(ctx); bound != nil && nativeDAVDrive(b) == bound.drive {
+		return routesFor(ctx, b.primary, it)
+	}
 	location, locationErr := b.readLocation(ctx, it)
 	var routes []readRoute
 	if !strings.HasPrefix(it.ID, "openlist:") {

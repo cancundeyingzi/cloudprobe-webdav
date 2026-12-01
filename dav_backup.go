@@ -19,6 +19,7 @@ type davOverwrite struct {
 	mount       *davMount
 	journal     *overwriteJournal
 	record      overwriteRecord
+	channel     *cloudChannelBinding
 	copyEntries map[string]overwriteObject
 }
 
@@ -164,6 +165,7 @@ type overwriteSnapshot struct {
 }
 
 func (o *davOverwrite) snapshot(ctx context.Context) (overwriteSnapshot, error) {
+	ctx = o.channelContext(ctx)
 	r := o.record
 	entries, err := listWithNativeIdentity(directoryLogContext(ctx), o.mount.drive, r.Target.Parent)
 	if err != nil {
@@ -267,6 +269,7 @@ func (f *davFS) backUpOverwrite(ctx context.Context, s *davRequestState, target 
 		return err
 	}
 	s.overwrite = next
+	ctx = next.channelContext(ctx)
 	defer f.invalidate(target.mount)
 	original := target.entry
 	original.Parent = target.parent
@@ -319,6 +322,21 @@ func (f *davFS) prepareOverwrite(ctx context.Context, s *davRequestState, target
 	}
 	r.Backup, r.Partial = overwriteNames(r.ID, dst)
 	o := &davOverwrite{journal: f.overwrites, mount: m, record: r}
+	if err := o.bindChannel(true); err != nil {
+		return nil, davCloudError(ctx, o.error(err))
+	}
+	ctx = o.channelContext(ctx)
+	if o.channel != nil {
+		current, err := f.lookup(ctx, s.source)
+		if err != nil {
+			return nil, err
+		}
+		if current.mount != m || current.parent != source.parent || !sameObservedEntry(&source.entry, &current.entry) ||
+			s.copySource != nil && !sameObservedEntry(s.copySource, &current.entry) {
+			return nil, davLocalError(ctx, http.StatusConflict, "执行通道无法核对覆盖操作的源对象身份")
+		}
+	}
+	r = o.record
 	snapshot, err := o.targetSnapshot(ctx)
 	if err != nil || !r.Original.matches(snapshot.target) || snapshot.backup != nil || snapshot.partial != nil {
 		return nil, davCloudError(ctx, o.error(errors.Join(errors.New("覆盖前的目标或暂存名称发生变化"), err)))
@@ -373,6 +391,7 @@ func (o *davOverwrite) copyPath(name string) string {
 }
 
 func (o *davOverwrite) lookupStaged(ctx context.Context, name string) (davNode, error) {
+	ctx = o.channelContext(ctx)
 	rel := o.copyPath(name)
 	parent, base := o.record.Target.Parent, o.record.Partial
 	if rel != "/" {
@@ -424,6 +443,7 @@ func (o *davOverwrite) saveCopyResult(ctx context.Context, entry davEntry, phase
 }
 
 func (f *davFS) stageOverwriteDirectory(ctx context.Context, o *davOverwrite) error {
+	ctx = o.channelContext(ctx)
 	r := o.record
 	created, err := o.mount.drive.Mkdir(ctx, r.Target.Parent, r.Partial)
 	f.invalidate(o.mount)
@@ -442,6 +462,7 @@ func (f *davFS) stageOverwriteDirectory(ctx context.Context, o *davOverwrite) er
 }
 
 func (o *davOverwrite) publishStagedDirectory(ctx context.Context) error {
+	ctx = o.channelContext(ctx)
 	matched := 1 // The root is checked separately by the native directory snapshot.
 	if err := walkOverwriteTree(ctx, o.mount.drive, o.record.Result.ID, func(name string, entry davEntry) error {
 		if !o.copyEntries[name].ownsCopy(&entry) {

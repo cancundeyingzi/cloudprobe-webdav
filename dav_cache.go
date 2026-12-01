@@ -144,6 +144,11 @@ func (c *davDirCache) invalidatePath(name string) {
 }
 
 func (f *davFS) listing(ctx context.Context, m *davMount, dir string) ([]davEntry, error) {
+	ctx = overwriteChannelContext(ctx, m)
+	// Shared cache keys do not distinguish the APIs behind a mount root.
+	if cloudChannelFromContext(ctx) != nil {
+		return f.queryDirectory(ctx, m, dir)
+	}
 	if f.readSnapshot(ctx) != nil {
 		epoch := f.dirCache.invalidateDirectory(m.Alias, dir)
 		entries, err := f.queryDirectory(ctx, m, dir)
@@ -165,7 +170,13 @@ func (f *davFS) listing(ctx context.Context, m *davMount, dir string) ([]davEntr
 }
 
 func (f *davFS) queryDirectory(ctx context.Context, m *davMount, dir string) ([]davEntry, error) {
-	entries, err := m.drive.List(ctx, dir)
+	var entries []davEntry
+	var err error
+	if cloudChannelFromContext(ctx) != nil {
+		entries, err = listWithNativeIdentity(ctx, m.drive, dir)
+	} else {
+		entries, err = m.drive.List(ctx, dir)
+	}
 	if err != nil {
 		return nil, davCloudError(ctx, err)
 	}

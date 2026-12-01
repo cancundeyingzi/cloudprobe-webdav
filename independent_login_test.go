@@ -264,7 +264,7 @@ func TestCloudChannelsRetryOnlyDefiniteRejection(t *testing.T) {
 			if uncertain {
 				primary.err = &davMutationError{Phase: "create", Err: errors.New("response lost")}
 			}
-			d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary}, {"bound", "root", backup}}, nodes: map[string]cloudChannelNode{}}
+			d := &cloudChannelDrive{channels: []cloudChannel{{"web", "/", primary, mobileWebChannel}, {"bound", "root", backup, mobileBoundChannel}}, nodes: map[string]cloudChannelNode{}}
 			_, err := d.Mkdir(context.Background(), "/", "folder")
 			entries, _ := backup.List(context.Background(), "root")
 			if uncertain {

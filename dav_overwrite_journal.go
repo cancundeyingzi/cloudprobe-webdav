@@ -53,6 +53,7 @@ type overwriteRecord struct {
 	ID         string            `json:"id"`
 	Mount      overwriteMount    `json:"mount"`
 	Method     string            `json:"method"`
+	Channel    cloudChannelID    `json:"channel,omitempty"`
 	Phase      string            `json:"phase"`
 	Source     overwriteLocation `json:"source"`
 	Target     overwriteLocation `json:"target"`

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -15,7 +17,15 @@ import (
 type cloudChannel struct {
 	name, root string
 	drive      davDrive
+	key        cloudChannelID
 }
+type cloudChannelID string
+
+const (
+	mobileWebChannel   cloudChannelID = "mobile-web"
+	mobileBoundChannel cloudChannelID = "mobile-bound"
+)
+
 type cloudChannelNode struct {
 	source int
 	entry  davEntry
@@ -35,6 +45,53 @@ type cloudChannelDrive struct {
 
 func cloudChannelKey(source int, id string) string {
 	return fmt.Sprintf("channel%d:%s", source, id)
+}
+
+func cloudChannelIndex(id string) (int, bool) {
+	rest, ok := strings.CutPrefix(id, "channel")
+	number, native, separated := strings.Cut(rest, ":")
+	i, err := strconv.Atoi(number)
+	return i, ok && separated && err == nil && i >= 0 && native != "" && cloudChannelKey(i, native) == id
+}
+
+type cloudChannelBinding struct {
+	drive  *cloudChannelDrive
+	source int
+}
+
+type cloudChannelBindingKey struct{}
+
+func (b *cloudChannelBinding) context(ctx context.Context) context.Context {
+	if b == nil || cloudChannelFromContext(ctx) == b {
+		return ctx
+	}
+	return context.WithValue(ctx, cloudChannelBindingKey{}, b)
+}
+
+func cloudChannelFromContext(ctx context.Context) *cloudChannelBinding {
+	binding, _ := ctx.Value(cloudChannelBindingKey{}).(*cloudChannelBinding)
+	return binding
+}
+
+func (d *cloudChannelDrive) binding(ctx context.Context) *cloudChannelBinding {
+	if bound := cloudChannelFromContext(ctx); bound != nil && bound.drive == d {
+		return bound
+	}
+	return nil
+}
+
+func (d *cloudChannelDrive) availableRoutes(ctx context.Context) iter.Seq2[int, cloudChannel] {
+	return func(yield func(int, cloudChannel) bool) {
+		if bound := d.binding(ctx); bound != nil {
+			yield(bound.source, d.channels[bound.source])
+			return
+		}
+		for i, channel := range d.channels {
+			if !yield(i, channel) {
+				return
+			}
+		}
+	}
 }
 
 func (d *cloudChannelDrive) rememberNode(source int, e davEntry, path []string, name string) string {
@@ -93,6 +150,9 @@ func (d *cloudChannelDrive) resolve(ctx context.Context, id string, source int, 
 	if n.source == source {
 		return n.entry, n.path, nil
 	}
+	if d.binding(ctx) != nil {
+		return davEntry{}, nil, errors.New("对象不属于覆盖操作绑定的通道")
+	}
 	found, err := c.resolvePath(ctx, n.path)
 	if err != nil {
 		return davEntry{}, nil, err
@@ -120,7 +180,7 @@ func (d *cloudChannelDrive) list(ctx context.Context, source int, parent *cloudC
 
 func (d *cloudChannelDrive) List(ctx context.Context, id string) ([]davEntry, error) {
 	var failures []string
-	for i, c := range d.channels {
+	for i, c := range d.availableRoutes(ctx) {
 		parent, path, err := d.resolve(ctx, id, i, false)
 		if err == nil {
 			var entries []davEntry
@@ -137,7 +197,7 @@ func (d *cloudChannelDrive) List(ctx context.Context, id string) ([]davEntry, er
 	return nil, errors.New(strings.Join(failures, "；"))
 }
 
-// ListExact 使用目录 ID 所属的通道。挂载根目录沿用普通列表的通道顺序。
+// ListExact 使用目录 ID 所属的通道。无通道 ID 的挂载根由覆盖事务指定通道。
 func (d *cloudChannelDrive) ListExact(ctx context.Context, id string) ([]davEntry, error) {
 	if id == "/" || id == "root" {
 		return d.List(ctx, id)
@@ -145,6 +205,9 @@ func (d *cloudChannelDrive) ListExact(ctx context.Context, id string) ([]davEntr
 	n, ok := d.node(id)
 	if !ok || !n.entry.Directory {
 		return nil, errors.New("缺少原生目录身份，无法指定通道查询")
+	}
+	if bound := d.binding(ctx); bound != nil && n.source != bound.source {
+		return nil, errors.New("目录不属于覆盖操作绑定的通道")
 	}
 	return d.list(ctx, n.source, &cloudChannelParent{id, n.entry.ID, n.path})
 }
@@ -175,7 +238,7 @@ func (d *cloudChannelDrive) matchesRenameParent(root, relative string, proof *cl
 
 func (d *cloudChannelDrive) ReadRoutes(ctx context.Context, e davEntry) []readRoute {
 	routes := []readRoute{}
-	for i, c := range d.channels {
+	for i, c := range d.availableRoutes(ctx) {
 		routes = append(routes, readRoute{Name: c.name, Resolve: func(ctx context.Context) (readTarget, error) {
 			native, _, err := d.resolve(ctx, e.ID, i, false)
 			if err != nil {
@@ -211,7 +274,7 @@ func channelMayRetry(err error) bool {
 }
 func (d *cloudChannelDrive) create(ctx context.Context, parent, name string, file *os.File) (davEntry, error) {
 	var last error
-	for i, c := range d.channels {
+	for i, c := range d.availableRoutes(ctx) {
 		p, path, err := d.resolve(ctx, parent, i, true)
 		if err != nil {
 			last = err
@@ -241,7 +304,7 @@ func (d *cloudChannelDrive) Upload(ctx context.Context, p, n string, f *os.File)
 }
 func (d *cloudChannelDrive) Remove(ctx context.Context, e davEntry) error {
 	var last error
-	for i, c := range d.channels {
+	for i, c := range d.availableRoutes(ctx) {
 		native, _, err := d.resolve(ctx, e.ID, i, true)
 		if err != nil {
 			last = err
@@ -269,6 +332,9 @@ func (d *cloudChannelDrive) exactObject(ctx context.Context, e davEntry) (cloudC
 	proof := e.channelParent
 	if !ok || proof == nil || e.Parent != proof.wrapper || proof.native == "" || proof.native != n.entry.Parent {
 		return cloudChannelNode{}, &davNotExecuted{errors.New("原生对象或原父目录已变化，未执行写入")}
+	}
+	if bound := d.binding(ctx); bound != nil && n.source != bound.source {
+		return cloudChannelNode{}, &davNotExecuted{errors.New("对象不属于覆盖操作绑定的通道")}
 	}
 	c := d.channels[n.source]
 	readCtx := directoryLogContext(ctx)
@@ -334,7 +400,7 @@ func (d *cloudChannelDrive) Move(ctx context.Context, e davEntry, parent, name s
 		return d.rename(ctx, e, name)
 	}
 	var last error
-	for i, c := range d.channels {
+	for i, c := range d.availableRoutes(ctx) {
 		native, _, err := d.resolve(ctx, e.ID, i, true)
 		if err != nil {
 			last = err

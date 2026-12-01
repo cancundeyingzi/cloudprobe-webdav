@@ -35,6 +35,7 @@ func overwriteParent(ctx context.Context, m *davMount, loc overwriteLocation) (s
 }
 
 func (o *davOverwrite) targetSnapshot(ctx context.Context) (overwriteSnapshot, error) {
+	ctx = o.channelContext(ctx)
 	target := o.record.Target
 	parent, err := overwriteParent(ctx, o.mount, target)
 	if err != nil || parent != target.Parent {
@@ -44,6 +45,7 @@ func (o *davOverwrite) targetSnapshot(ctx context.Context) (overwriteSnapshot, e
 }
 
 func (o *davOverwrite) prepareMove(ctx context.Context) error {
+	ctx = o.channelContext(ctx)
 	r := o.record
 	if r.From.Directory {
 		// Capture the source after backing up the destination. Children can
@@ -79,6 +81,7 @@ func (o *davOverwrite) prepareMove(ctx context.Context) error {
 }
 
 func (o *davOverwrite) reconcile(ctx context.Context, success bool) error {
+	ctx = o.channelContext(ctx)
 	r := o.record
 	s, err := o.targetSnapshot(ctx)
 	if err != nil {
@@ -144,6 +147,7 @@ func (r overwriteRecord) reconcileTimeout() time.Duration {
 }
 
 func (o *davOverwrite) confirmMoved(ctx context.Context) error {
+	ctx = o.channelContext(ctx)
 	s, err := o.targetSnapshot(ctx)
 	if err != nil {
 		return err
@@ -282,7 +286,7 @@ func (o *davOverwrite) restoreBackup(ctx context.Context, s overwriteSnapshot) e
 }
 
 func (f *davFS) recoverOverwrite(ctx context.Context, m *davMount, r overwriteRecord) (bool, error) {
-	if !slices.Contains(f.mountSnapshot(), m) {
+	if !m.Writable || mountForOverwrite(m) != r.Mount || !slices.Contains(f.mountSnapshot(), m) {
 		return false, nil
 	}
 	o := &davOverwrite{mount: m, journal: f.overwrites, record: r}
@@ -305,10 +309,13 @@ func (f *davFS) recoverOverwrite(ctx context.Context, m *davMount, r overwriteRe
 		return false, nil
 	}
 	current, ok := f.overwrites.current(r.ID)
-	if !ok {
+	if !ok || current.Mount != r.Mount {
 		return false, nil
 	}
 	o.record = current
+	if err := o.bindChannel(false); err != nil {
+		return false, o.error(err)
+	}
 	defer f.invalidate(m)
 	if err := o.reconcile(ctx, false); err != nil {
 		return false, o.error(err)

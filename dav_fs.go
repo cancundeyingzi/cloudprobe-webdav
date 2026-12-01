@@ -88,6 +88,7 @@ type davRequestState struct {
 	bodyBytes     int64
 	contentLength int64
 	copySize      int64
+	copySource    *davEntry
 	method        string
 	source        string
 	destination   string
@@ -161,6 +162,11 @@ func (f *davFS) lookup(ctx context.Context, name string) (davNode, error) {
 	if m == nil {
 		return davNode{}, os.ErrNotExist
 	}
+	ctx = overwriteChannelContext(ctx, m)
+	var backup *backupDAVDrive
+	if cloudChannelFromContext(ctx) == nil {
+		backup, _ = m.drive.(*backupDAVDrive)
+	}
 	n := davNode{entry: davEntry{Item: Item{ID: m.Root, Name: m.Alias, Directory: true}}, mount: m, virtual: true}
 	currentPath := "/" + m.Alias
 	for _, part := range parts[1:] {
@@ -175,7 +181,7 @@ func (f *davFS) lookup(ctx context.Context, name string) (davNode, error) {
 			}
 		}
 		listContext := scopedDAV(ctx, m, currentPath)
-		if backup, ok := m.drive.(*backupDAVDrive); ok {
+		if backup != nil {
 			listContext = backup.parentContext(listContext, n.entry)
 		}
 		entries, e := f.listing(listContext, m, n.entry.ID)
@@ -192,8 +198,7 @@ func (f *davFS) lookup(ctx context.Context, name string) (davNode, error) {
 				return davNode{}, os.ErrNotExist
 			}
 			entry = *found
-			backup, ok := m.drive.(*backupDAVDrive)
-			if !ok {
+			if backup == nil {
 				break
 			}
 			entry, e = backup.bindLocation(ctx, n.entry, entry)
@@ -258,7 +263,7 @@ func (f *davFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error 
 	if e != nil {
 		return e
 	}
-	ctx = scopedDAV(ctx, p.mount, name)
+	ctx = scopedDAV(overwriteChannelContext(ctx, p.mount), p.mount, name)
 	f.invalidate(p.mount)
 	if _, e = f.lookup(ctx, name); e == nil {
 		return os.ErrExist
@@ -366,7 +371,7 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 		}
 	}
 	m := src.mount
-	ctx = scopedDAV(ctx, m, oldName)
+	ctx = scopedDAV(overwriteChannelContext(ctx, m), m, oldName)
 	e = m.drive.Move(ctx, src.entry, parent, base)
 	f.invalidate(m)
 	if e != nil {
@@ -425,6 +430,7 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 		if e != nil {
 			return nil, e
 		}
+		ctx = overwriteChannelContext(ctx, p.mount)
 		clean, _ := davPath(name)
 		if overwrite := overwriteCopyAt(ctx, clean); overwrite != nil && (overwrite.mount != p.mount || overwrite.record.Target.Parent != p.entry.ID) {
 			return nil, davLocalError(ctx, http.StatusConflict, "复制目标的父目录已变化")
@@ -503,11 +509,23 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 		return nil, e
 	}
 	clean, _ := davPath(name)
-	ctx = scopedDAV(ctx, n.mount, clean)
+	ctx = scopedDAV(overwriteChannelContext(ctx, n.mount), n.mount, clean)
+	var deferCopyBody bool
+	if state := davState(ctx); state != nil && state.method == "COPY" && clean == state.source && n.mount != nil {
+		if _, dual := nativeDAVDrive(n.mount.drive).(*cloudChannelDrive); dual {
+			state.copySource = &n.entry
+			deferCopyBody = true
+		}
+	}
 	df := &davFile{fs: f, ctx: ctx, name: clean, node: n}
 	if !n.entry.Directory {
 		if state := davState(ctx); state != nil && state.method == "COPY" {
 			state.copySize = n.entry.Size
+			if deferCopyBody {
+				// COPY opens this file before it backs up the destination.
+				// Route selection for its body waits until the first read.
+				return df, nil
+			}
 		}
 		df.remote = newTransferReader(ctx, n.mount, n.entry, f.transfers)
 	}
@@ -535,6 +553,16 @@ type davFile struct {
 	committed               *davEntry
 }
 
+func (d *davFile) openCopyReader() {
+	if d.remote != nil || d.writing || d.node.mount == nil || d.node.entry.Directory {
+		return
+	}
+	if state := davState(d.ctx); state != nil && state.method == "COPY" && d.name == state.source {
+		ctx := overwriteChannelContext(d.ctx, d.node.mount)
+		d.remote = newTransferReader(ctx, d.node.mount, d.node.entry, d.fs.transfers)
+	}
+}
+
 func (d *davFile) Read(p []byte) (int, error) {
 	if d.closed {
 		return 0, os.ErrClosed
@@ -542,6 +570,7 @@ func (d *davFile) Read(p []byte) (int, error) {
 	if d.tmp != nil {
 		return d.tmp.Read(p)
 	}
+	d.openCopyReader()
 	if d.remote == nil {
 		return 0, os.ErrInvalid
 	}
@@ -558,6 +587,7 @@ func (d *davFile) Seek(off int64, whence int) (int64, error) {
 	if d.tmp != nil {
 		return d.tmp.Seek(off, whence)
 	}
+	d.openCopyReader()
 	if d.remote == nil {
 		return 0, os.ErrInvalid
 	}

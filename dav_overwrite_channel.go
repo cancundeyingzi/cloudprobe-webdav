@@ -1,0 +1,60 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+func legacyMobileChannel(index int) cloudChannelID {
+	// Version 1 records written before the channel field used this order.
+	switch index {
+	case 0:
+		return mobileWebChannel
+	case 1:
+		return mobileBoundChannel
+	default:
+		return ""
+	}
+}
+
+func (o *davOverwrite) bindChannel(starting bool) error {
+	index, wrapped := cloudChannelIndex(o.record.Original.ID)
+	drive, dual := nativeDAVDrive(o.mount.drive).(*cloudChannelDrive)
+	if !dual {
+		if o.record.Channel != "" || (o.record.Mount.Provider == "mobile" && wrapped) {
+			return errors.New("覆盖操作记录的移动云盘通道当前未启用")
+		}
+		return nil
+	}
+	if !wrapped || index >= len(drive.channels) {
+		return errors.New("无法从旧目标身份核对覆盖操作的通道")
+	}
+	available := drive.channels[index].key
+	expected := o.record.Channel
+	if starting {
+		expected = available
+	} else if expected == "" {
+		expected = legacyMobileChannel(index)
+	}
+	if expected == "" || available != expected {
+		return fmt.Errorf("覆盖操作记录的通道与原生对象身份不一致（%s）", expected)
+	}
+	if starting {
+		o.record.Channel = expected
+	}
+	o.channel = &cloudChannelBinding{drive: drive, source: index}
+	return nil
+}
+
+func (o *davOverwrite) channelContext(ctx context.Context) context.Context {
+	return o.channel.context(ctx)
+}
+
+func overwriteChannelContext(ctx context.Context, m *davMount) context.Context {
+	state := davState(ctx)
+	if state != nil && state.overwrite != nil && state.overwrite.mount == m {
+		return state.overwrite.channelContext(ctx)
+	}
+	return ctx
+}
