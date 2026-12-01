@@ -69,7 +69,7 @@ GUI 登录桥接还需要 Windows x64 与 .NET 8。出于本地部署和账号�
 Windows PowerShell 7 下运行：
 
 ```powershell
-.\scripts\package-windows.ps1 -SdkPath C:\path\to\authorized-sdk -OutputRoot C:\path\to\dist -ExpectedTag v1.12.10
+.\scripts\package-windows.ps1 -SdkPath C:\path\to\authorized-sdk -OutputRoot C:\path\to\dist -ExpectedTag v1.12.11
 ```
 
 脚本从源码编译 EXE 与 Bridge，按明确组件清单装配 SDK，使用默认 `data/` 验证真实引擎启动后清理测试资料并打包。输出 ZIP 不包含账号资料；Windows 仍需 .NET 8 x64 运行时。
