@@ -335,8 +335,23 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 	if oldClean == newClean {
 		return nil
 	}
+	// A relisted parent can have a different channel ID for the same DAV
+	// path. That does not turn a rename into a cross-directory move.
+	if path.Dir(oldClean) == path.Dir(newClean) && src.parent != dst.entry.ID {
+		return davLocalError(ctx, http.StatusConflict, "改名期间原父目录身份已变化，请刷新后重试")
+	}
 	if src.entry.Directory && strings.HasPrefix(newClean, oldClean+"/") {
 		return os.ErrPermission
+	}
+	parent := dst.entry.ID
+	if parent == src.parent {
+		if channels, ok := nativeDAVDrive(src.mount.drive).(*cloudChannelDrive); ok {
+			relative, ok := relativeDAVPath(src.mount, path.Dir(oldClean))
+			if !ok || !channels.matchesRenameParent(src.mount.Root, relative, src.entry.channelParent) {
+				return davLocalError(ctx, http.StatusConflict, "改名条目已不在请求的原父路径，请刷新后重试")
+			}
+		}
+		parent = ""
 	}
 	var overwrite *davOverwrite
 	if state := davState(ctx); state != nil && state.overwrite != nil {
@@ -346,20 +361,12 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 			r.Source.Parent != src.parent || r.Target.Parent != dst.entry.ID || !r.From.matches(&src.entry) {
 			return davLocalError(ctx, http.StatusConflict, "MOVE 源目标已变化，保留旧备份")
 		}
-		if err := overwrite.setPhase(overwriteMoving); err != nil {
-			return davSpoolError(ctx, overwrite.error(err))
-		}
-		snapshot, err := overwrite.snapshot(ctx)
-		if err != nil || snapshot.target != nil || !r.Original.matches(snapshot.backup) {
-			return errors.Join(davLocalError(ctx, http.StatusConflict, "MOVE 目标或备份在提交前已变化"), err, overwrite.setPhase(overwriteBackedUp))
+		if err := overwrite.prepareMove(ctx); err != nil {
+			return err
 		}
 	}
 	m := src.mount
 	ctx = scopedDAV(ctx, m, oldName)
-	parent := dst.entry.ID
-	if parent == src.parent {
-		parent = ""
-	}
 	e = m.drive.Move(ctx, src.entry, parent, base)
 	f.invalidate(m)
 	if e != nil {
@@ -368,7 +375,7 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 				e = errors.Join(e, overwrite.error(err))
 			}
 		} else if overwrite != nil && ctx.Err() == nil {
-			check, cancel := context.WithTimeout(ctx, overwriteCheckTimeout)
+			check, cancel := context.WithTimeout(ctx, overwrite.record.moveCheckTimeout())
 			err := overwrite.confirmMoved(check)
 			cancel()
 			if err == nil {

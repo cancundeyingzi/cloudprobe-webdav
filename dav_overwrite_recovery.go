@@ -17,9 +17,8 @@ func overwriteParent(ctx context.Context, m *davMount, loc overwriteLocation) (s
 	if parent == "" {
 		return id, nil
 	}
-	drive := nativeDAVDrive(m.drive)
 	for _, component := range strings.Split(parent, "/") {
-		entries, err := drive.List(directoryLogContext(ctx), id)
+		entries, err := listWithNativeIdentity(directoryLogContext(ctx), m.drive, id)
 		if err != nil {
 			return "", err
 		}
@@ -35,13 +34,53 @@ func overwriteParent(ctx context.Context, m *davMount, loc overwriteLocation) (s
 	return id, nil
 }
 
+func (o *davOverwrite) targetSnapshot(ctx context.Context) (overwriteSnapshot, error) {
+	target := o.record.Target
+	parent, err := overwriteParent(ctx, o.mount, target)
+	if err != nil || parent != target.Parent {
+		return overwriteSnapshot{}, errors.Join(errors.New("目标父目录已变化或无法核验"), err)
+	}
+	return o.snapshot(ctx)
+}
+
+func (o *davOverwrite) prepareMove(ctx context.Context) error {
+	r := o.record
+	if r.From.Directory {
+		// Capture the source after backing up the destination. Children can
+		// change while that backup is being checked without updating the root.
+		initial, err := o.moveSourceEntry(ctx)
+		if err != nil || !r.From.matches(initial) {
+			return davLocalError(ctx, http.StatusConflict, "派发前无法核验 MOVE 源目录")
+		}
+		r.SourceTree, err = overwriteTreeVersion(ctx, o.mount.drive, r.From.ID)
+		if err != nil {
+			return davCloudError(ctx, o.error(fmt.Errorf("核对 MOVE 源目录失败：%w", err)))
+		}
+		current, err := o.moveSourceEntry(ctx)
+		if err != nil || !r.From.matches(current) {
+			return davLocalError(ctx, http.StatusConflict, "核验期间 MOVE 源目录发生变化")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.Phase = overwriteMoving
+	if err := o.save(r); err != nil {
+		return davSpoolError(ctx, o.error(err))
+	}
+	snapshot, err := o.targetSnapshot(ctx)
+	if err != nil || snapshot.target != nil || !r.Original.matches(snapshot.backup) {
+		return errors.Join(davLocalError(ctx, http.StatusConflict, "MOVE 目标或备份在提交前已变化"), err, o.setPhase(overwriteBackedUp))
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, o.setPhase(overwriteBackedUp))
+	}
+	return nil
+}
+
 func (o *davOverwrite) reconcile(ctx context.Context, success bool) error {
 	r := o.record
-	parent, err := overwriteParent(ctx, o.mount, r.Target)
-	if err != nil || parent != r.Target.Parent {
-		return errors.Join(errors.New("目标父目录已变化或无法核验"), err)
-	}
-	s, err := o.snapshot(ctx)
+	s, err := o.targetSnapshot(ctx)
 	if err != nil {
 		return err
 	}
@@ -49,12 +88,8 @@ func (o *davOverwrite) reconcile(ctx context.Context, success bool) error {
 	case r.Phase == overwriteCommitted:
 		return o.cleanBackup(ctx, s)
 	case r.Phase == overwriteMoving:
-		// A lost or interrupted MOVE may have completed. Only its exact
-		// original object at the destination can prove that outcome.
-		if !r.From.matches(s.target) {
-			return errors.New("MOVE 尚未确认结果，保留源对象、目标和备份")
-		}
-		if err := o.verifyMoveSource(ctx); err != nil {
+		s, err = o.verifyMoved(ctx, s)
+		if err != nil {
 			return err
 		}
 	case success:
@@ -67,52 +102,101 @@ func (o *davOverwrite) reconcile(ctx context.Context, success bool) error {
 		}
 		return o.restoreBackup(ctx, s)
 	}
-	if !r.Original.matches(s.backup) {
-		return errors.New("覆盖提交前无法核验旧目标备份")
-	}
-	r.Phase, r.Result = overwriteCommitted, overwriteIdentity(*s.target)
-	if err := o.save(r); err != nil {
+	if err := o.recordCommit(s); err != nil {
 		return err
 	}
 	return o.cleanBackup(ctx, s)
 }
 
-func (r overwriteRecord) reconcileTimeout() time.Duration {
+func (o *davOverwrite) recordCommit(s overwriteSnapshot) error {
+	if !o.originalAt(s.backup) {
+		return errors.New("覆盖提交前无法核验旧目标备份")
+	}
+	r := o.record
+	r.Phase, r.Result = overwriteCommitted, overwriteIdentity(*s.target)
+	return o.save(r)
+}
+
+func (r overwriteRecord) backupCheckTimeout() time.Duration {
 	if r.Original.Directory {
 		return overwriteTreeTimeout + overwriteCheckTimeout
 	}
 	return overwriteCheckTimeout
 }
 
+func (r overwriteRecord) moveCheckTimeout() time.Duration {
+	if r.SourceTree != "" {
+		return overwriteTreeTimeout + overwriteCheckTimeout
+	}
+	return overwriteCheckTimeout
+}
+
+func (r overwriteRecord) reconcileTimeout() time.Duration {
+	timeout := r.backupCheckTimeout()
+	if r.Phase == overwriteMoving && r.SourceTree != "" {
+		timeout += overwriteTreeTimeout
+	}
+	if r.Original.Directory && r.Phase != overwriteCommitted && r.Phase != overwriteMoving {
+		// Rollback checks the old subtree both before and after renaming it.
+		timeout += overwriteTreeTimeout
+	}
+	return timeout
+}
+
 func (o *davOverwrite) confirmMoved(ctx context.Context) error {
-	s, err := o.snapshot(ctx)
+	s, err := o.targetSnapshot(ctx)
 	if err != nil {
 		return err
 	}
-	if !o.record.From.matches(s.target) || !o.record.Original.matches(s.backup) {
-		return errors.New("无法核验 MOVE 已提交")
+	s, err = o.verifyMoved(ctx, s)
+	if err != nil {
+		return err
 	}
-	return o.verifyMoveSource(ctx)
+	// The final acknowledgement may have been lost. Save the confirmed
+	// result now so the response handler can go straight to backup cleanup.
+	return o.recordCommit(s)
 }
 
-func (o *davOverwrite) verifyMoveSource(ctx context.Context) error {
+func (o *davOverwrite) verifyMoved(ctx context.Context, s overwriteSnapshot) (overwriteSnapshot, error) {
+	r := o.record
+	if !o.originalAt(s.backup) {
+		return overwriteSnapshot{}, errors.New("MOVE 的旧目标备份无法核验")
+	}
+	if r.SourceTree != "" {
+		if !r.From.identifies(s.target) {
+			return overwriteSnapshot{}, errors.New("无法确认 MOVE 的目标目录身份")
+		}
+		current, err := o.verifyDirectorySnapshot(ctx, s, s.target, r.SourceTree)
+		if err != nil {
+			return overwriteSnapshot{}, fmt.Errorf("无法确认 MOVE 的目标子树：%w", err)
+		}
+		s = current
+	} else if !r.From.matches(s.target) {
+		// Legacy records lack a source tree, so they retain the exact
+		// pre-move ETag check.
+		return overwriteSnapshot{}, errors.New("MOVE 尚未确认结果，保留源对象、目标和备份")
+	}
+	source, err := o.moveSourceEntry(ctx)
+	if err != nil {
+		return overwriteSnapshot{}, err
+	}
+	if source != nil {
+		return overwriteSnapshot{}, errors.New("MOVE 原路径仍被占用，保留备份")
+	}
+	return s, nil
+}
+
+func (o *davOverwrite) moveSourceEntry(ctx context.Context) (*davEntry, error) {
 	r := o.record
 	parent, err := overwriteParent(ctx, o.mount, r.Source)
 	if err != nil || parent != r.Source.Parent {
-		return errors.Join(errors.New("MOVE 源父目录已变化或无法核验"), err)
+		return nil, errors.Join(errors.New("MOVE 源父目录已变化或无法核验"), err)
 	}
-	list, err := nativeDAVDrive(o.mount.drive).List(directoryLogContext(ctx), parent)
+	list, err := listWithNativeIdentity(directoryLogContext(ctx), o.mount.drive, parent)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	source, err := uniqueNamedEntry(list, path.Base(r.Source.Path))
-	if err != nil {
-		return err
-	}
-	if source != nil {
-		return errors.New("MOVE 原路径仍被占用，保留备份")
-	}
-	return nil
+	return uniqueNamedEntry(list, path.Base(r.Source.Path))
 }
 
 func (o *davOverwrite) cleanBackup(ctx context.Context, s overwriteSnapshot) error {
@@ -123,24 +207,22 @@ func (o *davOverwrite) cleanBackup(ctx context.Context, s overwriteSnapshot) err
 	if s.backup == nil {
 		return o.journal.remove(r.ID)
 	}
-	if !r.Original.matches(s.backup) {
-		return errors.New("备份身份或版本已变化，保留备份")
+	s, err := o.verifyOriginal(ctx, s, s.backup)
+	if err != nil {
+		return fmt.Errorf("备份身份或内容无法核验，保留备份：%w", err)
 	}
-	if r.Original.Directory {
-		tree, err := overwriteTreeVersion(ctx, nativeDAVDrive(o.mount.drive), s.backup.ID)
-		if err != nil || tree != r.BackupTree {
-			return errors.Join(errors.New("备份目录的子树已变化或无法核验，保留备份"), err)
-		}
-		s, err = o.snapshot(ctx)
-		if err != nil || !r.Original.matches(s.backup) || !r.Result.matches(s.target) {
-			return errors.Join(errors.New("备份目录清理前发现对象变化，保留备份"), err)
-		}
+	if err := o.saveVerifiedBackup(s.backup, r.Phase); err != nil {
+		return err
+	}
+	current, err := o.targetSnapshot(ctx)
+	if err != nil || !sameObservedEntry(s.backup, current.backup) || !r.Result.matches(current.target) {
+		return errors.Join(errors.New("清理前目标或备份已变化，保留备份"), err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	removeErr := o.mount.drive.Remove(ctx, *s.backup)
-	current, err := o.snapshot(ctx)
+	removeErr := removeWithNativeIdentity(ctx, o.mount.drive, *current.backup)
+	current, err = o.targetSnapshot(ctx)
 	if err != nil || current.backup != nil || !r.Result.matches(current.target) {
 		return errors.Join(errors.New("已提交目标，旧备份清理结果待核验"), removeErr, err)
 	}
@@ -149,30 +231,39 @@ func (o *davOverwrite) cleanBackup(ctx context.Context, s overwriteSnapshot) err
 
 func (o *davOverwrite) restoreBackup(ctx context.Context, s overwriteSnapshot) error {
 	r := o.record
-	if s.backup == nil && r.Original.matches(s.target) {
+	if s.backup == nil && o.originalAt(s.target) {
 		if r.Phase == overwritePrepared {
 			return errors.New("备份请求结果尚未确认，旧目标仍在原路径")
 		}
+		if _, err := o.verifyOriginal(ctx, s, s.target); err != nil {
+			return fmt.Errorf("恢复后的旧目标内容无法核验：%w", err)
+		}
 		return o.journal.remove(r.ID)
-	}
-	if !r.Original.matches(s.backup) {
-		return errors.New("旧备份身份无法核验")
 	}
 	if s.target != nil && (r.Method != "COPY" || !r.Result.ownsCopy(s.target) || s.partial != nil) {
 		return errors.New("目标已被其他对象占用或版本变化，保留备份")
 	}
-	if err := o.setPhase(overwriteRestoring); err != nil {
+	s, err := o.verifyOriginal(ctx, s, s.backup)
+	if err != nil {
+		return fmt.Errorf("旧备份身份或内容无法核验：%w", err)
+	}
+	if err := o.saveVerifiedBackup(s.backup, overwriteRestoring); err != nil {
 		return err
 	}
+	current, err := o.targetSnapshot(ctx)
+	if err != nil || !sameObservedEntry(s.backup, current.backup) || !sameObservedEntry(s.target, current.target) || !sameObservedEntry(s.partial, current.partial) {
+		return errors.Join(errors.New("恢复前目标、备份或暂存对象已变化"), err)
+	}
+	s = current
 	drive := o.mount.drive
 	if s.target != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		moveErr := drive.Move(ctx, *s.target, "", r.Partial)
-		var err error
-		s, err = o.snapshot(ctx)
-		if err != nil || s.target != nil || !r.Result.ownsCopy(s.partial) || !r.Original.matches(s.backup) {
+		backup := s.backup
+		s, err = o.targetSnapshot(ctx)
+		if err != nil || s.target != nil || !r.Result.ownsCopy(s.partial) || !sameObservedEntry(backup, s.backup) {
 			return errors.Join(errors.New("复制结果隔离状态待核验，保留备份"), moveErr, err)
 		}
 	}
@@ -180,9 +271,12 @@ func (o *davOverwrite) restoreBackup(ctx context.Context, s overwriteSnapshot) e
 		return err
 	}
 	moveErr := drive.Move(ctx, *s.backup, "", path.Base(r.Target.Path))
-	current, err := o.snapshot(ctx)
-	if err != nil || current.backup != nil || !r.Original.matches(current.target) {
+	current, err = o.targetSnapshot(ctx)
+	if err != nil || current.backup != nil {
 		return errors.Join(errors.New("恢复旧目标名称未确认"), moveErr, err)
+	}
+	if _, err := o.verifyOriginal(ctx, current, current.target); err != nil {
+		return errors.Join(errors.New("恢复旧目标内容未确认"), moveErr, err)
 	}
 	return o.journal.remove(r.ID)
 }

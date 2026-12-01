@@ -44,9 +44,9 @@ func overwriteFixture(t *testing.T, method, phase string) (*fakeDAVDrive, *davMo
 
 func TestDAVOverwriteRecoveryFromDurablePhases(t *testing.T) {
 	for _, test := range []struct {
-		name, method, phase, change string
-		wantTarget                  string
-		wantPartial, keepRecord     bool
+		name, method, phase, change               string
+		wantTarget                                string
+		wantPartial, keepRecord, backupTagChanged bool
 	}{
 		{name: "backup-before-ack", method: "COPY", phase: overwritePrepared, wantTarget: "original"},
 		{name: "partial-directory", method: "COPY", phase: overwriteBackedUp, change: "partial", wantTarget: "original", wantPartial: true},
@@ -54,6 +54,7 @@ func TestDAVOverwriteRecoveryFromDurablePhases(t *testing.T) {
 		{name: "created-temporary-before-saving-id", method: "COPY", phase: overwriteBackedUp, change: "unrecorded-stage", wantTarget: "original", wantPartial: true},
 		{name: "published-before-ack", method: "COPY", phase: overwritePublishing, change: "partial", wantTarget: "original", wantPartial: true},
 		{name: "copy-committed", method: "COPY", phase: overwriteCommitted, change: "done", wantTarget: "new"},
+		{name: "copy-committed-after-backup-rename", method: "COPY", phase: overwriteCommitted, change: "done", wantTarget: "new", backupTagChanged: true},
 		{name: "backup-deleted-before-ack", method: "COPY", phase: overwriteCommitted, change: "cleaned", wantTarget: "new"},
 		{name: "move-before-final-ack", method: "MOVE", phase: overwriteMoving, change: "moved", wantTarget: "new"},
 		{name: "move-unknown", method: "MOVE", phase: overwriteMoving, keepRecord: true},
@@ -64,6 +65,9 @@ func TestDAVOverwriteRecoveryFromDurablePhases(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
 			drive, m, store, record := overwriteFixture(t, test.method, test.phase)
+			if test.backupTagChanged {
+				(&renameTimestampDrive{fakeDAVDrive: drive}).advanceTimestamp(record.Original.ID)
+			}
 			var result davEntry
 			switch test.change {
 			case "moved":
@@ -166,6 +170,9 @@ func TestDAVOverwriteRecoveryFromDurablePhases(t *testing.T) {
 
 func TestDAVOverwriteRecoveryStartsWhenMountReturns(t *testing.T) {
 	fixture, mount, stored, r := overwriteFixture(t, "COPY", overwritePrepared)
+	timestampDrive := &renameTimestampDrive{fakeDAVDrive: fixture}
+	timestampDrive.advanceTimestamp(r.Original.ID)
+	mount.drive = timestampDrive
 	d, in := asyncFixture(t)
 	addAsyncAccount(d, "recovered")
 	account := d.app.accounts["recovered"]
@@ -185,7 +192,7 @@ func TestDAVOverwriteRecoveryStartsWhenMountReturns(t *testing.T) {
 		if _, ok := d.overwrites.current(r.ID); !ok {
 			list, err := fixture.List(t.Context(), mount.Root)
 			target, lookupErr := uniqueNamedEntry(list, path.Base(r.Target.Path))
-			if err != nil || lookupErr != nil || !r.Original.matches(target) {
+			if err != nil || lookupErr != nil || !r.Original.identifies(target) || r.Original.matches(target) {
 				t.Fatalf("automatic recovery did not restore the original: %v, %v, %+v", err, lookupErr, target)
 			}
 			return
@@ -303,5 +310,301 @@ func TestDAVDirectoryCopyPreservesOldTreeWhenStagedChildDisappears(t *testing.T)
 	wantDAV(t, server.URL, "GET", root+"/target/child", "", 404, nil)
 	if records := fs.overwrites.pending(); len(records) != 0 {
 		t.Fatalf("the original tree was restored, but still pending: %+v", records)
+	}
+}
+
+type renameTimestampDrive struct {
+	*fakeDAVDrive
+	afterRename func(context.Context, davEntry, string) error
+}
+
+func (d *renameTimestampDrive) Move(ctx context.Context, entry davEntry, parent, name string) error {
+	if err := d.fakeDAVDrive.Move(ctx, entry, parent, name); err != nil {
+		return err
+	}
+	if entry.Directory {
+		d.advanceTimestamp(entry.ID)
+	}
+	if d.afterRename != nil {
+		return d.afterRename(ctx, entry, name)
+	}
+	return nil
+}
+
+func (d *renameTimestampDrive) advanceTimestamp(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry := d.entries[id]
+	entry.Modified = entry.Modified.Add(time.Minute)
+	d.entries[id] = entry
+}
+
+func TestDAVDirectoryOverwriteAcceptsRenameTimestamp(t *testing.T) {
+	const root = "/联通云盘-1"
+	headers := map[string]string{"Destination": "/dav" + root + "/target", "Depth": "infinity"}
+	for _, tc := range []struct {
+		name, method string
+		loseMoveAck  bool
+		denyUpload   bool
+		changeBackup bool
+		changeMoved  bool
+	}{
+		{name: "copy", method: "COPY"},
+		{name: "move with lost acknowledgement", method: "MOVE", loseMoveAck: true},
+		{name: "copy rollback", method: "COPY", denyUpload: true},
+		{name: "backup child changed", method: "COPY", changeBackup: true},
+		{name: "moved child changed", method: "MOVE", changeMoved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, drive, fs := testDAVService(t, true)
+			wantDAV(t, server.URL, "MKCOL", root+"/source", "", 201, nil)
+			wantDAV(t, server.URL, "PUT", root+"/source/child.txt", "new", 201, nil)
+			wantDAV(t, server.URL, "MKCOL", root+"/target", "", 201, nil)
+			wantDAV(t, server.URL, "PUT", root+"/target/original.txt", "old", 201, nil)
+			fs.mounts[0].drive = &renameTimestampDrive{fakeDAVDrive: drive, afterRename: func(ctx context.Context, entry davEntry, name string) error {
+				if name == "target" && !tc.denyUpload && !tc.changeBackup {
+					pending := fs.overwrites.pending()
+					if len(pending) != 1 {
+						t.Errorf("expected one durable overwrite, got %d", len(pending))
+					} else {
+						entries, err := drive.List(ctx, "0")
+						backup, lookupErr := uniqueNamedEntry(entries, pending[0].Backup)
+						if err != nil || lookupErr != nil || !pending[0].Original.matches(backup) {
+							t.Errorf("the backup's observed ETag should be saved before publishing: %v, %v", err, lookupErr)
+						}
+					}
+				}
+				if tc.changeBackup && strings.HasPrefix(name, "CloudProbe-backup-") {
+					_, err := drive.Mkdir(ctx, entry.ID, "external")
+					return err
+				}
+				if tc.changeMoved && name == "target" {
+					_, err := drive.Mkdir(ctx, entry.ID, "external")
+					return err
+				}
+				if tc.loseMoveAck && name == "target" {
+					return errors.New("MOVE acknowledgement lost")
+				}
+				return nil
+			}}
+			drive.failUpload = tc.denyUpload
+			if tc.denyUpload || tc.changeBackup || tc.changeMoved {
+				wantDAV(t, server.URL, tc.method, root+"/source", "", 502, headers)
+			} else {
+				wantDAV(t, server.URL, tc.method, root+"/source", "", 204, headers)
+			}
+			if tc.changeBackup || tc.changeMoved {
+				pending := fs.overwrites.pending()
+				if len(pending) != 1 {
+					t.Fatalf("changed backup must remain pending, got %+v", pending)
+				}
+				wantDAV(t, server.URL, "GET", root+"/"+pending[0].Backup+"/original.txt", "", 200, nil)
+				externalParent := pending[0].Backup
+				if tc.changeMoved {
+					externalParent = "target"
+				}
+				wantDAV(t, server.URL, "PROPFIND", root+"/"+externalParent+"/external", "", 207, map[string]string{"Depth": "0"})
+				wantDAV(t, server.URL, "MKCOL", root+"/target", "", 423, nil)
+				return
+			}
+			drive.failUpload = false
+			name, content := "child.txt", "new"
+			if tc.denyUpload {
+				name, content = "original.txt", "old"
+			}
+			if got := wantDAV(t, server.URL, "GET", root+"/target/"+name, "", 200, nil); string(got) != content {
+				t.Fatalf("target content = %q, want %q", got, content)
+			}
+			wantDAV(t, server.URL, "PUT", root+"/target/later.txt", "later", 201, nil)
+			if len(fs.overwrites.pending()) != 0 {
+				t.Fatal("verified overwrite left a path reservation")
+			}
+		})
+	}
+}
+
+func TestDAVRestoreLegacyDirectoryBackupWithRenameTimestamp(t *testing.T) {
+	for _, restored := range []bool{false, true} {
+		phase := overwritePrepared
+		if restored {
+			phase = overwriteRestoring
+		}
+		t.Run(phase, func(t *testing.T) {
+			drive, mount, store, record := overwriteFixture(t, "COPY", phase)
+			if err := store.save(record, true); err != nil {
+				t.Fatal(err)
+			}
+			timestampDrive := &renameTimestampDrive{fakeDAVDrive: drive}
+			timestampDrive.advanceTimestamp(record.Original.ID)
+			if restored {
+				entry := drive.entries[record.Original.ID]
+				if err := timestampDrive.Move(t.Context(), entry, "", "target"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mount.drive = timestampDrive
+			reopened := &davFS{mounts: []*davMount{mount}, overwrites: openOverwriteJournal(store.dir)}
+			done, err := reopened.recoverOverwrite(t.Context(), mount, record)
+			if !done || err != nil {
+				t.Fatalf("legacy v1 recovery did not finish: done=%v err=%v", done, err)
+			}
+			s := &davOverwrite{mount: mount, record: record}
+			current, err := s.snapshot(t.Context())
+			if err != nil || current.backup != nil || !record.Original.identifies(current.target) || record.Original.matches(current.target) {
+				t.Fatalf("original directory should be restored with a new ETag: %+v, err=%v", current, err)
+			}
+			if len(reopened.overwrites.pending()) != 0 {
+				t.Fatal("legacy record still blocks writes")
+			}
+		})
+	}
+}
+
+func TestDAVDirectoryMoveCapturesSourceAfterBackup(t *testing.T) {
+	server, drive, fs := testDAVService(t, true)
+	const root = "/联通云盘-1"
+	wantDAV(t, server.URL, "MKCOL", root+"/source", "", 201, nil)
+	wantDAV(t, server.URL, "MKCOL", root+"/target", "", 201, nil)
+	fs.mounts[0].drive = &renameTimestampDrive{fakeDAVDrive: drive, afterRename: func(ctx context.Context, _ davEntry, name string) error {
+		if !strings.HasPrefix(name, "CloudProbe-backup-") {
+			return nil
+		}
+		entries, err := drive.List(ctx, "0")
+		if err != nil {
+			return err
+		}
+		source, err := uniqueNamedEntry(entries, "source")
+		if err != nil || source == nil {
+			return errors.Join(errors.New("missing source in fixture"), err)
+		}
+		_, err = drive.Mkdir(ctx, source.ID, "added-while-backing-up")
+		return err
+	}}
+	wantDAV(t, server.URL, "MOVE", root+"/source", "", 204, map[string]string{"Destination": "/dav" + root + "/target"})
+	wantDAV(t, server.URL, "PROPFIND", root+"/target/added-while-backing-up", "", 207, map[string]string{"Depth": "0"})
+	if len(fs.overwrites.pending()) != 0 {
+		t.Fatal("verified move left a path reservation")
+	}
+}
+
+func TestDAVDirectoryCopyStopsBeforePublishWhenBackupChanges(t *testing.T) {
+	server, drive, fs := testDAVService(t, true)
+	const root = "/联通云盘-1"
+	wantDAV(t, server.URL, "MKCOL", root+"/source", "", 201, nil)
+	wantDAV(t, server.URL, "PUT", root+"/source/child.txt", "new", 201, nil)
+	wantDAV(t, server.URL, "MKCOL", root+"/target", "", 201, nil)
+	wantDAV(t, server.URL, "PUT", root+"/target/original.txt", "old", 201, nil)
+	native := &renameTimestampDrive{fakeDAVDrive: drive}
+	native.afterRename = func(ctx context.Context, _ davEntry, name string) error {
+		if name != "child.txt" {
+			return nil
+		}
+		records := fs.overwrites.pending()
+		if len(records) != 1 {
+			return errors.New("missing overwrite record in fixture")
+		}
+		_, err := drive.Mkdir(ctx, records[0].Original.ID, "external-item")
+		native.advanceTimestamp(records[0].Original.ID)
+		return err
+	}
+	fs.mounts[0].drive = native
+	wantDAV(t, server.URL, "COPY", root+"/source", "", 409, map[string]string{"Destination": "/dav" + root + "/target", "Depth": "infinity"})
+	wantDAV(t, server.URL, "GET", root+"/target/child.txt", "", 404, nil)
+	records := fs.overwrites.pending()
+	if len(records) != 1 || records[0].Phase != overwriteBackedUp {
+		t.Fatalf("an altered backup should block publishing: %+v", records)
+	}
+	wantDAV(t, server.URL, "GET", root+"/"+records[0].Backup+"/original.txt", "", 200, nil)
+	wantDAV(t, server.URL, "PROPFIND", root+"/"+records[0].Backup+"/external-item", "", 207, map[string]string{"Depth": "0"})
+}
+
+type relistedRenameParentDrive struct {
+	davDrive
+	fs          *davFS
+	mount       *davMount
+	afterSource bool
+	moveCalls   int
+}
+
+func (d *relistedRenameParentDrive) List(_ context.Context, parent string) ([]davEntry, error) {
+	switch parent {
+	case "0":
+		id := "primary-folder"
+		if d.afterSource {
+			id = "secondary-folder"
+		}
+		return []davEntry{{Item: Item{ID: id, Name: "folder", Directory: true}}}, nil
+	case "primary-folder":
+		d.afterSource = true
+		d.fs.invalidate(d.mount)
+		return []davEntry{{Item: Item{ID: "source", Name: "source.txt"}}}, nil
+	default:
+		return nil, nil
+	}
+}
+
+func (d *relistedRenameParentDrive) Move(context.Context, davEntry, string, string) error {
+	d.moveCalls++
+	return errors.New("unexpected mutation in fixture")
+}
+
+func TestDAVSameDirectoryRenameRejectsChangedParentIdentity(t *testing.T) {
+	mount := &davMount{Alias: "test", Root: "0", Writable: true}
+	fs := &davFS{mounts: []*davMount{mount}}
+	drive := &relistedRenameParentDrive{fs: fs, mount: mount}
+	mount.drive = drive
+	err := fs.Rename(t.Context(), "/test/folder/source.txt", "/test/folder/renamed.txt")
+	var status *davStatusError
+	if !errors.As(err, &status) || status.Code != http.StatusConflict || drive.moveCalls != 0 {
+		t.Fatalf("expected conflict before any move, calls=%d, err=%v", drive.moveCalls, err)
+	}
+}
+
+type exactRecoveryDrive struct {
+	*fakeDAVDrive
+	backupID     string
+	treeReads    int
+	exactRemoves int
+}
+
+func (d *exactRecoveryDrive) List(ctx context.Context, id string) ([]davEntry, error) {
+	if id == d.backupID {
+		return nil, errors.New("the ordinary listing can resolve a different channel")
+	}
+	return d.fakeDAVDrive.List(ctx, id)
+}
+
+func (d *exactRecoveryDrive) ListExact(ctx context.Context, id string) ([]davEntry, error) {
+	if id == d.backupID {
+		d.treeReads++
+	}
+	return d.fakeDAVDrive.List(ctx, id)
+}
+
+func (d *exactRecoveryDrive) Remove(context.Context, davEntry) error {
+	return errors.New("the ordinary delete can resolve a different channel")
+}
+
+func (d *exactRecoveryDrive) RemoveExact(ctx context.Context, entry davEntry) error {
+	d.exactRemoves++
+	return d.fakeDAVDrive.Remove(ctx, entry)
+}
+
+func TestDAVOverwriteRecoveryChecksAndRemovesBackupOnOwningChannel(t *testing.T) {
+	base, mount, store, record := overwriteFixture(t, "COPY", overwriteCommitted)
+	target, err := base.Mkdir(t.Context(), mount.Root, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Result = overwriteIdentity(target)
+	if err := store.save(record, true); err != nil {
+		t.Fatal(err)
+	}
+	native := &exactRecoveryDrive{fakeDAVDrive: base, backupID: record.Original.ID}
+	mount.drive = &backupDAVDrive{primary: native}
+	fs := &davFS{mounts: []*davMount{mount}, overwrites: store}
+	done, err := fs.recoverOverwrite(t.Context(), mount, record)
+	if !done || err != nil || native.treeReads != 1 || native.exactRemoves != 1 {
+		t.Fatalf("recovery done=%v, reads=%d, removes=%d, err=%v", done, native.treeReads, native.exactRemoves, err)
 	}
 }

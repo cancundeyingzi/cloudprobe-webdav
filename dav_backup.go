@@ -43,6 +43,26 @@ func nativeDAVDrive(d davDrive) davDrive {
 	}
 }
 
+// Evidence for recovery must come from the channel that issued a recorded ID.
+func listWithNativeIdentity(ctx context.Context, d davDrive, parent string) ([]davEntry, error) {
+	native := nativeDAVDrive(d)
+	if exact, ok := native.(interface {
+		ListExact(context.Context, string) ([]davEntry, error)
+	}); ok {
+		return exact.ListExact(ctx, parent)
+	}
+	return native.List(ctx, parent)
+}
+
+func removeWithNativeIdentity(ctx context.Context, d davDrive, entry davEntry) error {
+	if exact, ok := d.(interface {
+		RemoveExact(context.Context, davEntry) error
+	}); ok {
+		return exact.RemoveExact(ctx, entry)
+	}
+	return d.Remove(ctx, entry)
+}
+
 func overwriteIdentity(entry davEntry) overwriteObject {
 	tag, _ := (davInfo{entry}).ETag(context.Background())
 	return overwriteObject{ID: entry.ID, ETag: tag, Directory: entry.Directory}
@@ -65,7 +85,8 @@ func (o overwriteObject) ownsCopy(entry *davEntry) bool {
 	return o.matches(entry)
 }
 
-// A directory entry's tag need not change when a child is added or replaced.
+// The root's name and ETag can change on rename. The digest covers descendants
+// only, and callers check that the root still has the expected object ID.
 func overwriteTreeVersion(ctx context.Context, drive davDrive, id string) (string, error) {
 	digest := sha256.New()
 	encode := json.NewEncoder(digest)
@@ -91,7 +112,7 @@ func walkOverwriteTree(ctx context.Context, drive davDrive, id string, visit fun
 		}
 		parent := queue[0]
 		queue = queue[1:]
-		entries, err := drive.List(directoryLogContext(ctx), parent.id)
+		entries, err := listWithNativeIdentity(directoryLogContext(ctx), drive, parent.id)
 		if err != nil {
 			return err
 		}
@@ -144,7 +165,7 @@ type overwriteSnapshot struct {
 
 func (o *davOverwrite) snapshot(ctx context.Context) (overwriteSnapshot, error) {
 	r := o.record
-	entries, err := nativeDAVDrive(o.mount.drive).List(directoryLogContext(ctx), r.Target.Parent)
+	entries, err := listWithNativeIdentity(directoryLogContext(ctx), o.mount.drive, r.Target.Parent)
 	if err != nil {
 		return overwriteSnapshot{}, err
 	}
@@ -163,6 +184,60 @@ func (o *davOverwrite) snapshot(ctx context.Context) (overwriteSnapshot, error) 
 		*item.dst = it
 	}
 	return s, nil
+}
+
+func sameObservedEntry(before, after *davEntry) bool {
+	if before == nil {
+		return after == nil
+	}
+	return overwriteIdentity(*before).matches(after)
+}
+
+// originalAt checks identity at a known path. A directory's saved subtree
+// must also be verified before confirming its rename, restoring or deleting it.
+func (o *davOverwrite) originalAt(entry *davEntry) bool {
+	if o.record.Original.Directory {
+		return o.record.Original.identifies(entry)
+	}
+	return o.record.Original.matches(entry)
+}
+
+func (o *davOverwrite) verifyDirectorySnapshot(ctx context.Context, s overwriteSnapshot, entry *davEntry, expectedTree string) (overwriteSnapshot, error) {
+	tree, err := overwriteTreeVersion(ctx, o.mount.drive, entry.ID)
+	if err != nil {
+		return overwriteSnapshot{}, err
+	}
+	if tree != expectedTree {
+		return overwriteSnapshot{}, errors.New("目录子树与记录不一致")
+	}
+	// Make sure the same parent, objects and names remain after the scan.
+	current, err := o.targetSnapshot(ctx)
+	if err != nil {
+		return overwriteSnapshot{}, err
+	}
+	if !sameObservedEntry(s.target, current.target) || !sameObservedEntry(s.backup, current.backup) || !sameObservedEntry(s.partial, current.partial) {
+		return overwriteSnapshot{}, errors.New("目录核验期间目标、备份或暂存对象发生变化")
+	}
+	return current, nil
+}
+
+func (o *davOverwrite) verifyOriginal(ctx context.Context, s overwriteSnapshot, entry *davEntry) (overwriteSnapshot, error) {
+	if !o.originalAt(entry) {
+		return overwriteSnapshot{}, errors.New("旧目标的对象身份或文件版本不符")
+	}
+	if o.record.Original.Directory {
+		return o.verifyDirectorySnapshot(ctx, s, entry, o.record.BackupTree)
+	}
+	return s, nil
+}
+
+func (o *davOverwrite) saveVerifiedBackup(entry *davEntry, phase string) error {
+	r := o.record
+	r.Original, r.Phase = overwriteIdentity(*entry), phase
+	if r.Original == o.record.Original && r.Phase == o.record.Phase {
+		return nil
+	}
+	return o.save(r)
 }
 
 func (o *davOverwrite) save(r overwriteRecord) error {
@@ -203,13 +278,17 @@ func (f *davFS) backUpOverwrite(ctx context.Context, s *davRequestState, target 
 		s.overwrite = nil
 		return davCloudError(ctx, moveErr)
 	}
-	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), overwriteCheckTimeout)
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), next.record.backupCheckTimeout())
 	defer cancel()
-	snapshot, err := next.snapshot(check)
-	if err != nil || snapshot.target != nil || !next.record.Original.matches(snapshot.backup) || snapshot.partial != nil {
+	snapshot, err := next.targetSnapshot(check)
+	if err != nil || snapshot.target != nil || snapshot.partial != nil {
 		return davCloudError(ctx, next.error(errors.Join(errors.New("目标备份结果未确认"), moveErr, err)))
 	}
-	if err := next.setPhase(overwriteBackedUp); err != nil {
+	snapshot, err = next.verifyOriginal(check, snapshot, snapshot.backup)
+	if err != nil {
+		return davCloudError(ctx, next.error(errors.Join(errors.New("目标备份结果未确认"), moveErr, err)))
+	}
+	if err := next.saveVerifiedBackup(snapshot.backup, overwriteBackedUp); err != nil {
 		return davSpoolError(ctx, next.error(err))
 	}
 	return ctx.Err()
@@ -240,11 +319,7 @@ func (f *davFS) prepareOverwrite(ctx context.Context, s *davRequestState, target
 	}
 	r.Backup, r.Partial = overwriteNames(r.ID, dst)
 	o := &davOverwrite{journal: f.overwrites, mount: m, record: r}
-	parent, err := overwriteParent(ctx, m, r.Target)
-	if err != nil || parent != r.Target.Parent {
-		return nil, davCloudError(ctx, o.error(errors.Join(errors.New("覆盖前目标父目录无法核验"), err)))
-	}
-	snapshot, err := o.snapshot(ctx)
+	snapshot, err := o.targetSnapshot(ctx)
 	if err != nil || !r.Original.matches(snapshot.target) || snapshot.backup != nil || snapshot.partial != nil {
 		return nil, davCloudError(ctx, o.error(errors.Join(errors.New("覆盖前的目标或暂存名称发生变化"), err)))
 	}
@@ -252,18 +327,18 @@ func (f *davFS) prepareOverwrite(ctx context.Context, s *davRequestState, target
 		return nil, err
 	}
 	if r.Original.Directory {
-		r.BackupTree, err = overwriteTreeVersion(ctx, nativeDAVDrive(m.drive), r.Original.ID)
+		r.BackupTree, err = overwriteTreeVersion(ctx, m.drive, r.Original.ID)
 		if err != nil {
 			return nil, davCloudError(ctx, o.error(fmt.Errorf("核对旧目录失败：%w", err)))
 		}
-		o.record = r
-		// Traversing a directory can take time. Check the target again just
-		// before journaling its rename.
-		snapshot, err = o.snapshot(ctx)
+		// A tree scan can take time. Recheck the original name and parent
+		// before recording the rename.
+		snapshot, err = o.targetSnapshot(ctx)
 		if err != nil || !r.Original.matches(snapshot.target) || snapshot.backup != nil || snapshot.partial != nil {
 			return nil, davCloudError(ctx, o.error(errors.Join(errors.New("覆盖前的目标或暂存名称发生变化"), err)))
 		}
 	}
+	o.record = r
 	if err := o.journal.save(r, true); err != nil {
 		return nil, davSpoolError(ctx, o.error(err))
 	}
@@ -308,7 +383,7 @@ func (o *davOverwrite) lookupStaged(ctx context.Context, name string) (davNode, 
 		}
 		parent = dir.ID
 	}
-	entries, err := nativeDAVDrive(o.mount.drive).List(directoryLogContext(ctx), parent)
+	entries, err := listWithNativeIdentity(directoryLogContext(ctx), o.mount.drive, parent)
 	if err != nil {
 		return davNode{}, davCloudError(ctx, err)
 	}
@@ -367,9 +442,8 @@ func (f *davFS) stageOverwriteDirectory(ctx context.Context, o *davOverwrite) er
 }
 
 func (o *davOverwrite) publishStagedDirectory(ctx context.Context) error {
-	drive := nativeDAVDrive(o.mount.drive)
 	matched := 1 // The root is checked separately by the native directory snapshot.
-	if err := walkOverwriteTree(ctx, drive, o.record.Result.ID, func(name string, entry davEntry) error {
+	if err := walkOverwriteTree(ctx, o.mount.drive, o.record.Result.ID, func(name string, entry davEntry) error {
 		if !o.copyEntries[name].ownsCopy(&entry) {
 			return davLocalError(ctx, http.StatusConflict, "暂存目录包含未确认或已被修改的子项")
 		}

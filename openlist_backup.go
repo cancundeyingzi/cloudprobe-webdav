@@ -349,10 +349,21 @@ func (b *backupDAVDrive) Upload(ctx context.Context, parent, name string, f *os.
 	return it, err
 }
 func (b *backupDAVDrive) Remove(ctx context.Context, it davEntry) error {
+	return b.remove(ctx, it, false)
+}
+func (b *backupDAVDrive) RemoveExact(ctx context.Context, it davEntry) error {
+	return b.remove(ctx, it, true)
+}
+func (b *backupDAVDrive) remove(ctx context.Context, it davEntry, exact bool) error {
 	if strings.HasPrefix(it.ID, "openlist:") {
 		return &davNotExecuted{errOpenListReadOnly}
 	}
-	err := b.primary.Remove(ctx, it)
+	var err error
+	if exact {
+		err = removeWithNativeIdentity(ctx, b.primary, it)
+	} else {
+		err = b.primary.Remove(ctx, it)
+	}
 	if err == nil || !confirmedMutationRejection(err) {
 		b.forget(it)
 	}

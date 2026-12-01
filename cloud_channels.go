@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -20,27 +21,66 @@ type cloudChannelNode struct {
 	entry  davEntry
 	path   []string
 }
+
+// cloudChannelParent 是读取或创建条目时保存的不可变父目录证明，用于核对之后的路径变化。
+type cloudChannelParent struct {
+	wrapper, native string
+	path            []string
+}
 type cloudChannelDrive struct {
 	channels []cloudChannel
 	mu       sync.Mutex
 	nodes    map[string]cloudChannelNode
 }
 
-func (d *cloudChannelDrive) remember(source int, e davEntry, parent string, path []string) davEntry {
-	key := fmt.Sprintf("channel%d:%s", source, e.ID)
+func cloudChannelKey(source int, id string) string {
+	return fmt.Sprintf("channel%d:%s", source, id)
+}
+
+func (d *cloudChannelDrive) rememberNode(source int, e davEntry, path []string, name string) string {
+	key := cloudChannelKey(source, e.ID)
 	d.mu.Lock()
-	d.nodes[key] = cloudChannelNode{source, e, append([]string(nil), path...)}
+	d.nodes[key] = cloudChannelNode{source, e, append(append([]string(nil), path...), name)}
 	d.mu.Unlock()
-	e.ID = key
-	e.Parent = parent
+	return key
+}
+
+func (d *cloudChannelDrive) remember(source int, e davEntry, parent *cloudChannelParent, name string) davEntry {
+	e.Parent = parent.native
+	e.ID = d.rememberNode(source, e, parent.path, name)
+	e.Parent, e.channelParent = parent.wrapper, parent
 	return e
 }
 func (d *cloudChannelDrive) node(id string) (cloudChannelNode, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n, ok := d.nodes[id]
-	return n, ok
+	return n, ok && id == cloudChannelKey(n.source, n.entry.ID)
 }
+
+func (c cloudChannel) resolvePath(ctx context.Context, path []string) (davEntry, error) {
+	current := davEntry{Item: Item{ID: c.root, Directory: true}}
+	for _, name := range path {
+		if !current.Directory || current.ID == "" {
+			return davEntry{}, errors.New("通道父路径缺少目录身份")
+		}
+		entries, err := c.drive.List(ctx, current.ID)
+		if err != nil {
+			return davEntry{}, err
+		}
+		next, err := uniqueNamedEntry(entries, name)
+		if err != nil {
+			return davEntry{}, err
+		}
+		if next == nil {
+			return davEntry{}, errors.New("通道尚未返回同路径对象")
+		}
+		next.Parent = current.ID
+		current = *next
+	}
+	return current, nil
+}
+
 func (d *cloudChannelDrive) resolve(ctx context.Context, id string, source int, write bool) (davEntry, []string, error) {
 	c := d.channels[source]
 	if id == "/" || id == "root" {
@@ -53,56 +93,40 @@ func (d *cloudChannelDrive) resolve(ctx context.Context, id string, source int, 
 	if n.source == source {
 		return n.entry, n.path, nil
 	}
-	parent := c.root
-	for i, name := range n.path {
-		entries, err := c.drive.List(ctx, parent)
-		if err != nil {
-			return davEntry{}, nil, err
-		}
-		var found *davEntry
-		for _, e := range entries {
-			if e.Name == name {
-				if found != nil {
-					return davEntry{}, nil, errors.New("备用渠道存在重名对象，未自动关联")
-				}
-				copy := e
-				found = &copy
-			}
-		}
-		if found == nil {
-			return davEntry{}, nil, errors.New("备用渠道尚未返回同路径对象")
-		}
-		if i == len(n.path)-1 {
-			if found.Directory != n.entry.Directory || (!found.Directory && found.Size != n.entry.Size) {
-				return davEntry{}, nil, errors.New("备用渠道对象与当前目录快照不一致")
-			}
-			if !found.Directory && write && (n.entry.ContentVersion == "" || found.ContentVersion != n.entry.ContentVersion) {
-				return davEntry{}, nil, errors.New("备用写入渠道无法核验同一文件版本，请刷新后重试")
-			}
-			found.Parent = parent
-			return *found, n.path, nil
-		}
-		if !found.Directory {
-			return davEntry{}, nil, errors.New("备用渠道父路径不是目录")
-		}
-		parent = found.ID
+	found, err := c.resolvePath(ctx, n.path)
+	if err != nil {
+		return davEntry{}, nil, err
 	}
-	return davEntry{}, nil, errors.New("备用渠道目录映射无效")
+	if found.Directory != n.entry.Directory || (!found.Directory && found.Size != n.entry.Size) {
+		return davEntry{}, nil, errors.New("备用渠道对象与当前目录快照不一致")
+	}
+	if !found.Directory && write && (n.entry.ContentVersion == "" || found.ContentVersion != n.entry.ContentVersion) {
+		return davEntry{}, nil, errors.New("备用写入渠道无法核验同一文件版本，请刷新后重试")
+	}
+	return found, n.path, nil
 }
+
+func (d *cloudChannelDrive) list(ctx context.Context, source int, parent *cloudChannelParent) ([]davEntry, error) {
+	entries, err := d.channels[source].drive.List(ctx, parent.native)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]davEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, d.remember(source, e, parent, e.Name))
+	}
+	return out, nil
+}
+
 func (d *cloudChannelDrive) List(ctx context.Context, id string) ([]davEntry, error) {
 	var failures []string
 	for i, c := range d.channels {
 		parent, path, err := d.resolve(ctx, id, i, false)
 		if err == nil {
 			var entries []davEntry
-			entries, err = c.drive.List(ctx, parent.ID)
+			entries, err = d.list(ctx, i, &cloudChannelParent{id, parent.ID, path})
 			if err == nil {
-				out := make([]davEntry, 0, len(entries))
-				for _, e := range entries {
-					e.Parent = parent.ID
-					out = append(out, d.remember(i, e, id, append(append([]string(nil), path...), e.Name)))
-				}
-				return out, nil
+				return entries, nil
 			}
 		}
 		if ctx.Err() != nil {
@@ -112,6 +136,43 @@ func (d *cloudChannelDrive) List(ctx context.Context, id string) ([]davEntry, er
 	}
 	return nil, errors.New(strings.Join(failures, "；"))
 }
+
+// ListExact 使用目录 ID 所属的通道。挂载根目录沿用普通列表的通道顺序。
+func (d *cloudChannelDrive) ListExact(ctx context.Context, id string) ([]davEntry, error) {
+	if id == "/" || id == "root" {
+		return d.List(ctx, id)
+	}
+	n, ok := d.node(id)
+	if !ok || !n.entry.Directory {
+		return nil, errors.New("缺少原生目录身份，无法指定通道查询")
+	}
+	return d.list(ctx, n.source, &cloudChannelParent{id, n.entry.ID, n.path})
+}
+
+// A cached DAV lookup and the channel's node index may have been populated
+// by different listings. Check the observed path against the request's path.
+func (d *cloudChannelDrive) matchesRenameParent(root, relative string, proof *cloudChannelParent) bool {
+	if proof == nil {
+		return false
+	}
+	var rootPath []string
+	if root != "/" && root != "root" {
+		node, ok := d.node(root)
+		if !ok || !node.entry.Directory {
+			return false
+		}
+		rootPath = node.path
+	}
+	if len(proof.path) < len(rootPath) || !slices.Equal(proof.path[:len(rootPath)], rootPath) {
+		return false
+	}
+	var expected []string
+	if relative != "/" {
+		expected = strings.Split(strings.TrimPrefix(relative, "/"), "/")
+	}
+	return slices.Equal(proof.path[len(rootPath):], expected)
+}
+
 func (d *cloudChannelDrive) ReadRoutes(ctx context.Context, e davEntry) []readRoute {
 	routes := []readRoute{}
 	for i, c := range d.channels {
@@ -163,8 +224,7 @@ func (d *cloudChannelDrive) create(ctx context.Context, parent, name string, fil
 			e, err = c.drive.Upload(ctx, p.ID, name, file)
 		}
 		if err == nil {
-			e.Parent = p.ID
-			return d.remember(i, e, parent, append(append([]string(nil), path...), name)), nil
+			return d.remember(i, e, &cloudChannelParent{parent, p.ID, path}, name), nil
 		}
 		last = err
 		if !channelMayRetry(err) || ctx.Err() != nil {
@@ -198,7 +258,81 @@ func (d *cloudChannelDrive) Remove(ctx context.Context, e davEntry) error {
 	}
 	return last
 }
+
+func (d *cloudChannelDrive) rememberMove(source int, entry davEntry, parent, name string, path []string) {
+	entry.Parent, entry.Name = parent, name
+	d.rememberNode(source, entry, path, name)
+}
+
+func (d *cloudChannelDrive) exactObject(ctx context.Context, e davEntry) (cloudChannelNode, error) {
+	n, ok := d.node(e.ID)
+	proof := e.channelParent
+	if !ok || proof == nil || e.Parent != proof.wrapper || proof.native == "" || proof.native != n.entry.Parent {
+		return cloudChannelNode{}, &davNotExecuted{errors.New("原生对象或原父目录已变化，未执行写入")}
+	}
+	c := d.channels[n.source]
+	readCtx := directoryLogContext(ctx)
+	parent, err := c.resolvePath(readCtx, proof.path)
+	if err != nil {
+		return cloudChannelNode{}, &davNotExecuted{fmt.Errorf("无法核对%s的原父目录：%w", c.name, err)}
+	}
+	if !parent.Directory || parent.ID != proof.native {
+		return cloudChannelNode{}, &davNotExecuted{errors.New("原路径的父目录已变化，未执行写入")}
+	}
+	entries, err := c.drive.List(readCtx, parent.ID)
+	if err != nil {
+		return cloudChannelNode{}, &davNotExecuted{fmt.Errorf("无法核对%s的原目录：%w", c.name, err)}
+	}
+	current, err := uniqueNamedEntry(entries, e.Name)
+	if err != nil {
+		return cloudChannelNode{}, &davNotExecuted{err}
+	}
+	if current == nil || current.ID != n.entry.ID || current.Directory != e.Directory ||
+		e.ContentVersion != "" && current.ContentVersion != e.ContentVersion {
+		return cloudChannelNode{}, &davNotExecuted{errors.New("原目录中的对象已变化，未执行写入")}
+	}
+	if err := ctx.Err(); err != nil {
+		return cloudChannelNode{}, &davNotExecuted{err}
+	}
+	current.Parent = parent.ID
+	n.entry = *current
+	return n, nil
+}
+
+// RemoveExact 在对象 ID 所属的通道重新核验身份和版本，再删除对象。
+func (d *cloudChannelDrive) RemoveExact(ctx context.Context, e davEntry) error {
+	n, err := d.exactObject(ctx, e)
+	if err != nil {
+		return err
+	}
+	current := n.entry
+	current.ID = e.ID
+	if !sameCheckpointObject(e, current) {
+		return &davNotExecuted{errors.New("对象版本已变化，未执行删除")}
+	}
+	return d.channels[n.source].drive.Remove(ctx, n.entry)
+}
+
+func (d *cloudChannelDrive) rename(ctx context.Context, e davEntry, name string) error {
+	n, err := d.exactObject(ctx, e)
+	if err != nil {
+		return err
+	}
+	c := d.channels[n.source]
+	if err := c.drive.Move(ctx, n.entry, "", name); err != nil {
+		if channelMayRetry(err) {
+			return &davNotExecuted{fmt.Errorf("%s未执行改名，其他通道无法核验同一对象：%w", c.name, err)}
+		}
+		return err
+	}
+	d.rememberMove(n.source, n.entry, n.entry.Parent, name, e.channelParent.path)
+	return nil
+}
+
 func (d *cloudChannelDrive) Move(ctx context.Context, e davEntry, parent, name string) error {
+	if parent == "" {
+		return d.rename(ctx, e, name)
+	}
 	var last error
 	for i, c := range d.channels {
 		native, _, err := d.resolve(ctx, e.ID, i, true)
@@ -213,11 +347,7 @@ func (d *cloudChannelDrive) Move(ctx context.Context, e davEntry, parent, name s
 		}
 		err = c.drive.Move(ctx, native, p.ID, name)
 		if err == nil {
-			native.Parent = p.ID
-			native.Name = name
-			d.mu.Lock()
-			d.nodes[e.ID] = cloudChannelNode{i, native, append(append([]string(nil), path...), name)}
-			d.mu.Unlock()
+			d.rememberMove(i, native, p.ID, name, path)
 			return nil
 		}
 		last = err

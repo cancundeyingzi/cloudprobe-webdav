@@ -57,6 +57,7 @@ type overwriteRecord struct {
 	Source     overwriteLocation `json:"source"`
 	Target     overwriteLocation `json:"target"`
 	From       overwriteObject   `json:"source_object"`
+	SourceTree string            `json:"source_tree,omitempty"`
 	Original   overwriteObject   `json:"original_object"`
 	Result     overwriteObject   `json:"result_object"`
 	Backup     string            `json:"backup_name"`
@@ -97,6 +98,11 @@ func (r overwriteRecord) validate(id string) error {
 	if r.Original.Directory {
 		if decoded, err := hex.DecodeString(r.BackupTree); err != nil || len(decoded) != 32 {
 			return errors.New("备份目录缺少子树核验记录")
+		}
+	}
+	if r.SourceTree != "" {
+		if decoded, err := hex.DecodeString(r.SourceTree); r.Method != "MOVE" || !r.From.Directory || err != nil || len(decoded) != 32 {
+			return errors.New("MOVE 源目录的子树核验记录无效")
 		}
 	}
 	switch r.Phase {

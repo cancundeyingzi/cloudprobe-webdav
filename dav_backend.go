@@ -24,6 +24,7 @@ import (
 
 type davEntry struct {
 	backupPath     *backupPathNode
+	channelParent  *cloudChannelParent
 	ContentVersion string `json:"-"`
 	Parent         string `json:"-"`
 	Item
@@ -39,7 +40,8 @@ type davDrive interface {
 	Mkdir(context.Context, string, string) (davEntry, error)
 	Upload(context.Context, string, string, *os.File) (davEntry, error)
 	Remove(context.Context, davEntry) error
-	Move(context.Context, davEntry, string, string) error
+	// An empty parent keeps the entry in its original directory.
+	Move(ctx context.Context, entry davEntry, parent, name string) error
 }
 
 type davUpstreamError struct {

@@ -156,6 +156,7 @@ func TestPhoneWindowIgnoresLauncherExitWhileBrowserConnected(t *testing.T) {
 
 func TestMobileWebOperationsVerifyIdentityAndCompletion(t *testing.T) {
 	var item map[string]any
+	var parent string
 	var uploaded []byte
 	complete := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -174,12 +175,16 @@ func TestMobileWebOperationsVerifyIdentityAndCompletion(t *testing.T) {
 		switch r.URL.Path {
 		case "/file/list":
 			items := []any{}
-			if item != nil {
+			if in["parentFileId"] == "" {
+				t.Error("verification listed an empty parent")
+			}
+			if item != nil && in["parentFileId"] == parent {
 				items = append(items, item)
 			}
 			data["items"] = items
 			data["nextPageCursor"] = ""
 		case "/file/create":
+			parent = valueString(in["parentFileId"])
 			item = map[string]any{"fileId": "stable-id", "name": in["name"], "type": in["type"], "size": in["size"]}
 			data = map[string]any{"fileId": "stable-id", "fileName": in["name"], "uploadId": "session", "partInfos": []any{map[string]any{"partNumber": 1, "uploadUrl": "http://" + r.Host + "/part"}}}
 		case "/file/complete":
@@ -188,8 +193,18 @@ func TestMobileWebOperationsVerifyIdentityAndCompletion(t *testing.T) {
 			if in["fileId"] != "stable-id" {
 				t.Error("wrong ID")
 			}
+			if in["name"] == "unverified.txt" {
+				t.Error("rename was sent without a known original parent")
+			}
 			item["name"] = in["name"]
 		case "/file/batchMove":
+			ids := list(in["fileIds"])
+			if in["toParentFileId"] != "archive" || len(ids) != 1 || ids[0] != "stable-id" {
+				t.Error("batchMove called outside the explicit cross-directory move", in)
+				http.Error(w, "unexpected batchMove", http.StatusBadRequest)
+				return
+			}
+			parent = "archive"
 		case "/recyclebin/batchTrash":
 			item = nil
 		default:
@@ -205,18 +220,27 @@ func TestMobileWebOperationsVerifyIdentityAndCompletion(t *testing.T) {
 	}
 	defer f.Close()
 	f.WriteString("independent-content")
-	e, err := d.Upload(context.Background(), "/", "file.txt", f)
+	e, err := d.Upload(context.Background(), "docs", "file.txt", f)
 	if err != nil || !complete || string(uploaded) != "independent-content" || e.ID != "stable-id" {
 		t.Fatal("upload not confirmed", err)
 	}
-	if err = d.Move(context.Background(), e, "/", "renamed.txt"); err != nil {
+	unknownParent := e
+	unknownParent.Parent = ""
+	if err := d.Move(context.Background(), unknownParent, "", "unverified.txt"); !channelMayRetry(err) {
+		t.Fatalf("rename without an original parent did not stop before writing: %v", err)
+	}
+	if err = d.Move(context.Background(), e, "", "renamed.txt"); err != nil {
 		t.Fatal(err)
 	}
 	e.Name = "renamed.txt"
+	if err = d.Move(context.Background(), e, "archive", "relocated.txt"); err != nil {
+		t.Fatal(err)
+	}
+	e.Parent, e.Name = "archive", "relocated.txt"
 	if err = d.Remove(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := d.List(context.Background(), "/")
+	entries, err := d.List(context.Background(), "archive")
 	if err != nil || len(entries) != 0 {
 		t.Fatal("remove not reflected", err)
 	}

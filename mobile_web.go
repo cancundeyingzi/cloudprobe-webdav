@@ -264,6 +264,12 @@ func (d *mobileWebDrive) Remove(ctx context.Context, e davEntry) error {
 	return mutationFailure(err, "核验回收站操作", true)
 }
 func (d *mobileWebDrive) Move(ctx context.Context, e davEntry, parent, name string) error {
+	if parent == "" {
+		parent = e.Parent
+		if parent == "" {
+			return &davNotExecuted{errors.New("移动官网对象缺少原父目录，无法核验改名")}
+		}
+	}
 	changed := false
 	if parent != e.Parent {
 		_, err := d.post(ctx, "/file/batchMove", map[string]any{"fileIds": []string{e.ID}, "toParentFileId": parent})
