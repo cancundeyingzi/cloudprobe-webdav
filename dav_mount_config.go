@@ -21,6 +21,11 @@ func validateSavedDAVMounts(mounts []davSavedMount) error {
 		if strings.TrimSpace(m.Root) == "" || strings.ContainsAny(m.Root, "\r\n\x00") {
 			return fmt.Errorf("挂载 %s 的根目录 ID 无效", m.Alias)
 		}
+		if m.MobileRoot != nil {
+			if err := m.MobileRoot.validate(m.Root); err != nil {
+				return fmt.Errorf("挂载 %s 的移动子目录记录无效：%w", m.Alias, err)
+			}
+		}
 		if m.UploadStorageMode != "" && m.UploadStorageMode != "memory" && m.UploadStorageMode != "disk" && m.UploadStorageMode != "auto" {
 			return fmt.Errorf("挂载 %s 的上传缓存方式无效", m.Alias)
 		}

@@ -32,6 +32,9 @@ type quarkMockUpload struct {
 	Parts            map[int][]byte
 	Content          []byte
 }
+
+const quarkFixturePartSize = 64 << 10
+
 type quarkFixture struct {
 	server           *httptest.Server
 	mu               sync.Mutex
@@ -237,7 +240,7 @@ func (f *quarkFixture) serve(w http.ResponseWriter, r *http.Request) {
 		size, _ := nonnegativeInteger(b["size"])
 		f.uploads[task] = &quarkMockUpload{ID: task, Parent: valueString(b["pdir_fid"]), Name: valueString(b["file_name"]), Size: size, Parts: map[int][]byte{}}
 		f.mu.Unlock()
-		reply(map[string]any{"task_id": task, "part_size": 65536, "upload_id": "up-" + task, "bucket": "bucket", "obj_key": "objects/" + task, "auth_info": "fixture-auth", "callback": map[string]any{"callbackUrl": "fixture"}, "upload_url": f.server.URL}, map[string]any{"part_size": 65536})
+		reply(map[string]any{"task_id": task, "part_size": quarkFixturePartSize, "upload_id": "up-" + task, "bucket": "bucket", "obj_key": "objects/" + task, "auth_info": "fixture-auth", "callback": map[string]any{"callbackUrl": "fixture"}, "upload_url": f.server.URL}, map[string]any{"part_size": quarkFixturePartSize})
 	case "/file/update/hash":
 		reply(map[string]any{"finish": false}, nil)
 	case "/file/upload/auth":

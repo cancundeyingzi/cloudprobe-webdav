@@ -3,12 +3,21 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 	"time"
 )
 
 const lockRetryDelay = 20 * time.Millisecond
+
+func fileLockBusy(err error) bool {
+	const (
+		sharingViolation = syscall.Errno(32)
+		lockViolation    = syscall.Errno(33)
+	)
+	return errors.Is(err, sharingViolation) || errors.Is(err, lockViolation)
+}
 
 func tryLockFile(path string) (*os.File, error) {
 	pointer, err := syscall.UTF16PtrFromString(path)

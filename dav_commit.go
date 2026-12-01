@@ -11,30 +11,38 @@ import (
 )
 
 func (d *davFile) checkUploadTarget(old *davEntry) error {
+	_, err := d.verifiedUploadTarget(old)
+	return err
+}
+
+// Return the freshly listed entry so a resumed upload uses current parent
+// evidence before renaming its original target.
+func (d *davFile) verifiedUploadTarget(old *davEntry) (*davEntry, error) {
 	f, m := d.fs, d.node.mount
 	f.invalidate(m)
 	parent, _, err := f.parent(d.ctx, d.name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if parent.entry.ID != d.node.parent {
-		return davLocalError(d.ctx, http.StatusConflict, "上传期间目标父目录已变化，未覆盖目标")
+		return nil, davLocalError(d.ctx, http.StatusConflict, "上传期间目标父目录已变化，未覆盖目标")
 	}
 	current, err := f.lookup(d.ctx, d.name)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return nil, err
 	}
 	if old == nil && err == nil || old != nil && os.IsNotExist(err) {
-		return davLocalError(d.ctx, http.StatusConflict, "上传期间目标已变化，未覆盖目标")
+		return nil, davLocalError(d.ctx, http.StatusConflict, "上传期间目标已变化，未覆盖目标")
 	}
 	if old != nil {
 		before, _ := (davInfo{*old}).ETag(d.ctx)
 		after, _ := (davInfo{current.entry}).ETag(d.ctx)
 		if before != after || current.entry.Directory {
-			return davLocalError(d.ctx, http.StatusConflict, "上传期间目标内容已变化，未覆盖目标")
+			return nil, davLocalError(d.ctx, http.StatusConflict, "上传期间目标内容已变化，未覆盖目标")
 		}
+		return &current.entry, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func (d *davFile) confirmCommittedObject(created davEntry, size int64) error {

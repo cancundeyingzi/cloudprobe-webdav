@@ -613,7 +613,7 @@ func TestSystemNavigationWithoutFilesIsNotConfirmedEmpty(t *testing.T) {
 func TestOpenListCredentialStorageDoesNotExposeTokens(t *testing.T) {
 	g := &guiApp{data: t.TempDir(), accounts: map[string]guiAccount{}, nonce: "session", host: "localhost:123"}
 	stored := openListSaved{openListInput: openListInput{Enabled: true, Address: "https://openlist.test", Root: "/cloud", Token: "openlist-private-token", MetaPassword: "directory-private-pass"}, Identity: "account", Verified: true}
-	if e := g.saveOpenList("key", stored); e != nil {
+	if e := g.saveOpenList(context.Background(), "key", stored); e != nil {
 		t.Fatal(e)
 	}
 	raw, e := os.ReadFile(g.data + string(os.PathSeparator) + "openlist-config.bin")

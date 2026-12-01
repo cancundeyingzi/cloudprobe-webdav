@@ -27,6 +27,9 @@ func (g *guiApp) guiReadDrive(key string, cl *Client) (davDrive, *transferRuntim
 		for _, mount := range g.dav.mounts {
 			if g.dav.run != nil && mount.Identity != "" && mount.Identity == davIdentity(account) {
 				drive, runtime := mount.drive, g.dav.transfers
+				if mount.accountReadDrive != nil {
+					drive = mount.accountReadDrive
+				}
 				g.dav.mu.Unlock()
 				return drive, runtime, nil
 			}

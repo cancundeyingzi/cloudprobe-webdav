@@ -235,10 +235,10 @@ func TestOpenListConcurrentProcessesPreserveAllKeys(t *testing.T) {
 	first, _ := g.openListConfig("a-0", nil, "identity")
 	second, _ := g.openListConfig("a-0", nil, "identity")
 	first.Token = "updated"
-	if err := g.saveOpenList("a-0", *first); err != nil {
+	if err := g.saveOpenList(ctx, "a-0", *first); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.saveOpenList("a-0", *second); err == nil {
+	if err := g.saveOpenList(ctx, "a-0", *second); err == nil {
 		t.Fatal("stale same-key update accepted")
 	}
 }
@@ -252,7 +252,7 @@ func TestOpenListTransactionChild(t *testing.T) {
 	g := &guiApp{data: dir}
 	for i := 0; i < 12; i++ {
 		key := fmt.Sprintf("%s-%d", prefix, i)
-		if err := g.saveOpenList(key, openListSaved{openListInput: openListInput{Enabled: true, Token: key}, Identity: "identity"}); err != nil {
+		if err := g.saveOpenList(t.Context(), key, openListSaved{openListInput: openListInput{Enabled: true, Token: key}, Identity: "identity"}); err != nil {
 			t.Fatal(err)
 		}
 	}

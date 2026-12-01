@@ -140,6 +140,10 @@ func resumableDrive(d davDrive) bool {
 		return true
 	case *backupDAVDrive:
 		return resumableDrive(v.primary)
+	case *cloudChannelDrive:
+		if root := v.mountRoot; root != nil && root.nativeIDs {
+			return resumableDrive(v.channels[root.source].drive)
+		}
 	}
 	return false
 }

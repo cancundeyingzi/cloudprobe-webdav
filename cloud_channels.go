@@ -39,8 +39,12 @@ type cloudChannelParent struct {
 }
 type cloudChannelDrive struct {
 	channels []cloudChannel
-	mu       sync.Mutex
-	nodes    map[string]cloudChannelNode
+	// Set once before publishing a subdirectory mount. Paths stay relative to
+	// the account root so exact mutations can verify the original parent.
+	mountRoot *mobileMountRoot
+	rootError error // Unverified native drives can back a read-only OpenList fallback.
+	mu        sync.Mutex
+	nodes     map[string]cloudChannelNode
 }
 
 func cloudChannelKey(source int, id string) string {
@@ -82,6 +86,10 @@ func (d *cloudChannelDrive) binding(ctx context.Context) *cloudChannelBinding {
 
 func (d *cloudChannelDrive) availableRoutes(ctx context.Context) iter.Seq2[int, cloudChannel] {
 	return func(yield func(int, cloudChannel) bool) {
+		if root := d.mountRoot; root != nil {
+			yield(root.source, d.channels[root.source])
+			return
+		}
 		if bound := d.binding(ctx); bound != nil {
 			yield(bound.source, d.channels[bound.source])
 			return
@@ -94,8 +102,15 @@ func (d *cloudChannelDrive) availableRoutes(ctx context.Context) iter.Seq2[int, 
 	}
 }
 
+func (d *cloudChannelDrive) objectKey(source int, id string) string {
+	if root := d.mountRoot; root != nil && root.nativeIDs && root.source == source {
+		return id
+	}
+	return cloudChannelKey(source, id)
+}
+
 func (d *cloudChannelDrive) rememberNode(source int, e davEntry, path []string, name string) string {
-	key := cloudChannelKey(source, e.ID)
+	key := d.objectKey(source, e.ID)
 	d.mu.Lock()
 	d.nodes[key] = cloudChannelNode{source, e, append(append([]string(nil), path...), name)}
 	d.mu.Unlock()
@@ -108,16 +123,34 @@ func (d *cloudChannelDrive) remember(source int, e davEntry, parent *cloudChanne
 	e.Parent, e.channelParent = parent.wrapper, parent
 	return e
 }
+
+func (d *cloudChannelDrive) checkMountChild(entry davEntry, parent string) error {
+	if root := d.mountRoot; root != nil && (entry.ID == "" || entry.ID == "/" || entry.ID == "root" ||
+		entry.ID == root.entry.ID || entry.Parent != "" && entry.Parent != parent) {
+		return errors.New("子目录返回的子对象身份或父目录无效")
+	}
+	return nil
+}
+
 func (d *cloudChannelDrive) node(id string) (cloudChannelNode, bool) {
+	if d.rootError != nil {
+		return cloudChannelNode{}, false
+	}
+	if root := d.mountRoot; root != nil && id == root.configured {
+		return root.cloudChannelNode, true
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n, ok := d.nodes[id]
-	return n, ok && id == cloudChannelKey(n.source, n.entry.ID)
+	return n, ok && id == d.objectKey(n.source, n.entry.ID)
 }
 
 func (c cloudChannel) resolvePath(ctx context.Context, path []string) (davEntry, error) {
 	current := davEntry{Item: Item{ID: c.root, Directory: true}}
 	for _, name := range path {
+		if err := ctx.Err(); err != nil {
+			return davEntry{}, err
+		}
 		if !current.Directory || current.ID == "" {
 			return davEntry{}, errors.New("通道父路径缺少目录身份")
 		}
@@ -132,13 +165,42 @@ func (c cloudChannel) resolvePath(ctx context.Context, path []string) (davEntry,
 		if next == nil {
 			return davEntry{}, errors.New("通道尚未返回同路径对象")
 		}
+		if next.ID == "" || next.ID == "/" || next.ID == "root" || next.Parent != "" && next.Parent != current.ID {
+			return davEntry{}, errors.New("通道目录条目的身份或父目录无效")
+		}
 		next.Parent = current.ID
 		current = *next
 	}
 	return current, nil
 }
 
+// Start inside the mounted directory, even if its former account path now
+// leads to a replacement. Node paths and rename proofs include the prefix.
+func (d *cloudChannelDrive) resolveNodePath(ctx context.Context, source int, path []string) (davEntry, error) {
+	channel := d.channels[source]
+	if root := d.mountRoot; root != nil {
+		if source != root.source || len(path) < len(root.path) || !slices.Equal(path[:len(root.path)], root.path) {
+			return davEntry{}, errors.New("对象路径不在已绑定的挂载目录内")
+		}
+		channel.root = root.entry.ID
+		path = path[len(root.path):]
+	}
+	return channel.resolvePath(ctx, path)
+}
+
 func (d *cloudChannelDrive) resolve(ctx context.Context, id string, source int, write bool) (davEntry, []string, error) {
+	if d.rootError != nil {
+		return davEntry{}, nil, d.rootError
+	}
+	if root := d.mountRoot; root != nil {
+		bound := d.binding(ctx)
+		if source != root.source || bound != nil && bound.source != source {
+			return davEntry{}, nil, errors.New("操作通道与挂载根目录不一致")
+		}
+		if id == "/" || id == "root" {
+			return davEntry{}, nil, errors.New("子目录挂载不能访问账号根目录")
+		}
+	}
 	c := d.channels[source]
 	if id == "/" || id == "root" {
 		return davEntry{Item: Item{ID: c.root, Directory: true}}, nil, nil
@@ -148,7 +210,18 @@ func (d *cloudChannelDrive) resolve(ctx context.Context, id string, source int, 
 		return davEntry{}, nil, errors.New("目录映射已失效，请刷新目录")
 	}
 	if n.source == source {
-		return n.entry, n.path, nil
+		if d.mountRoot == nil || id == d.mountRoot.configured {
+			return n.entry, n.path, nil
+		}
+		// The DAV cache or an open handle may predate an upstream move.
+		found, err := d.resolveNodePath(ctx, source, n.path)
+		if err != nil {
+			return davEntry{}, nil, err
+		}
+		if found.ID != n.entry.ID || found.Directory != n.entry.Directory {
+			return davEntry{}, nil, errors.New("挂载目录内的原路径已更换对象")
+		}
+		return found, n.path, nil
 	}
 	if d.binding(ctx) != nil {
 		return davEntry{}, nil, errors.New("对象不属于覆盖操作绑定的通道")
@@ -173,6 +246,9 @@ func (d *cloudChannelDrive) list(ctx context.Context, source int, parent *cloudC
 	}
 	out := make([]davEntry, 0, len(entries))
 	for _, e := range entries {
+		if err := d.checkMountChild(e, parent.native); err != nil {
+			return nil, err
+		}
 		out = append(out, d.remember(source, e, parent, e.Name))
 	}
 	return out, nil
@@ -208,6 +284,9 @@ func (d *cloudChannelDrive) ListExact(ctx context.Context, id string) ([]davEntr
 	}
 	if bound := d.binding(ctx); bound != nil && n.source != bound.source {
 		return nil, errors.New("目录不属于覆盖操作绑定的通道")
+	}
+	if d.mountRoot != nil {
+		return d.List(ctx, id)
 	}
 	return d.list(ctx, n.source, &cloudChannelParent{id, n.entry.ID, n.path})
 }
@@ -287,6 +366,9 @@ func (d *cloudChannelDrive) create(ctx context.Context, parent, name string, fil
 			e, err = c.drive.Upload(ctx, p.ID, name, file)
 		}
 		if err == nil {
+			if err := d.checkMountChild(e, p.ID); err != nil {
+				return davEntry{}, mutationFailure(err, "核验子目录中的新对象", true)
+			}
 			return d.remember(i, e, &cloudChannelParent{parent, p.ID, path}, name), nil
 		}
 		last = err
@@ -338,7 +420,7 @@ func (d *cloudChannelDrive) exactObject(ctx context.Context, e davEntry) (cloudC
 	}
 	c := d.channels[n.source]
 	readCtx := directoryLogContext(ctx)
-	parent, err := c.resolvePath(readCtx, proof.path)
+	parent, err := d.resolveNodePath(readCtx, n.source, proof.path)
 	if err != nil {
 		return cloudChannelNode{}, &davNotExecuted{fmt.Errorf("无法核对%s的原父目录：%w", c.name, err)}
 	}

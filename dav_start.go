@@ -121,6 +121,13 @@ func configureDAVMounts(in *davStartInput, cfg *davSavedConfig, previous davSave
 		a := accounts[sel.Account]
 		saved := savedMountInput(sel, a)
 		if !in.restore {
+			if a.Provider == "mobile" {
+				proof, err := previousMobileRoot(previous.Mounts, saved)
+				if err != nil {
+					return err
+				}
+				saved.MobileRoot = proof
+			}
 			cfg.Mounts = append(cfg.Mounts, saved)
 		}
 	}
@@ -204,7 +211,7 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) erro
 	server.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
 		return context.WithValue(ctx, davIncomingConnectionKey{}, "webdav-"+randomKey()[:10])
 	}
-	if e = writePrivateJSON(filepath.Join(g.data, "webdav.json"), cfg); e != nil {
+	if e = writeDAVConfig(filepath.Join(g.data, "webdav.json"), cfg); e != nil {
 		cancel()
 		listener.Close()
 		return e

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,11 +34,38 @@ func memoryQuarkDAV(t *testing.T, mode string) (*httptest.Server, *quarkFixture,
 func TestQuarkMemoryPipelinesHashesAfterPartsAndNeverSpools(t *testing.T) {
 	server, fixture, fs, _ := memoryQuarkDAV(t, "memory")
 	payload := bytes.Repeat([]byte("0123456789abcdef"), (6<<20)/16+3)
-	partSeen := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// An HTTP/1 server blocked on cloud backpressure cannot always read a
+	// client disconnect. Cancel its request directly when this test ends.
+	dav := server.Config.Handler
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCtx, stop := context.WithCancel(r.Context())
+		detach := context.AfterFunc(ctx, stop)
+		defer detach()
+		defer stop()
+		dav.ServeHTTP(w, r.WithContext(requestCtx))
+	})
+	type milestone struct {
+		stage string
+		part  int
+		at    time.Time
+	}
+	progress := make(chan milestone)
+	mark := func(stage string, part int) {
+		select {
+		case progress <- milestone{stage, part, time.Now()}:
+		case <-ctx.Done():
+		}
+	}
 	var hashes atomic.Int64
 	base := fixture.server.Config.Handler
 	fixture.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/file/update/hash") {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/file/upload/auth"):
+			mark("auth", 0)
+		case strings.HasSuffix(r.URL.Path, "/file/update/hash"):
+			mark("hash", 0)
 			data, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(data))
 			var values map[string]any
@@ -48,15 +76,11 @@ func TestQuarkMemoryPipelinesHashesAfterPartsAndNeverSpools(t *testing.T) {
 			hashes.Add(1)
 		}
 		base.ServeHTTP(w, r)
-		if strings.HasPrefix(r.URL.Path, "/objects/") && r.Method == "PUT" {
-			select {
-			case partSeen <- struct{}{}:
-			default:
-			}
+		if strings.HasPrefix(r.URL.Path, "/objects/") && r.Method == "PUT" && w.Header().Get("ETag") != "" {
+			part, _ := strconv.Atoi(r.URL.Query().Get("partNumber"))
+			mark("ack", part)
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	release := make(chan struct{})
@@ -79,27 +103,81 @@ func TestQuarkMemoryPipelinesHashesAfterPartsAndNeverSpools(t *testing.T) {
 	request.SetBasicAuth("tester", "test-password-123")
 	type response struct {
 		value *http.Response
+		body  []byte
 		err   error
 	}
 	done := make(chan response, 1)
-	go func() { r, e := http.DefaultClient.Do(request); done <- response{r, e} }()
-	select {
-	case <-partSeen:
-	case <-ctx.Done():
-		t.Fatal("cloud did not receive data before client EOF")
+	started := time.Now()
+	go func() {
+		r, err := http.DefaultClient.Do(request)
+		var body []byte
+		if err == nil {
+			body, err = io.ReadAll(r.Body)
+			r.Body.Close()
+		}
+		done <- response{r, body, err}
+	}()
+
+	// A slow runner must still acknowledge each new part and finish the PUT.
+	const idleLimit = 8 * time.Second
+	idle := time.NewTimer(idleLimit)
+	defer idle.Stop()
+	firstACK, lastACK := started, started
+	var awaitingAuth bool
+	var checkpointWindows time.Duration
+	parts := 0
+	stage := "waiting for first part before client EOF"
+	stageStarted := started
+	var result response
+upload:
+	for {
+		select {
+		case p := <-progress:
+			switch p.stage {
+			case "auth", "hash":
+				// This gap includes the prior ACK save and, before the next
+				// part, its fingerprint save. It bounds their combined cost.
+				if awaitingAuth {
+					checkpointWindows += p.at.Sub(lastACK)
+					awaitingAuth = false
+				}
+				if p.stage == "hash" && stage != "final commit" {
+					stage = "final commit"
+					stageStarted = p.at
+					idle.Reset(idleLimit)
+				}
+			case "ack":
+				if p.part != parts+1 {
+					t.Fatalf("unexpected acknowledged part %d after %d", p.part, parts)
+				}
+				parts = p.part
+				if parts == 1 {
+					if hashes.Load() != 0 {
+						t.Fatal("hash was submitted before complete client input")
+					}
+					firstACK = p.at
+					close(release)
+					stage = "remaining parts and checkpoints"
+					stageStarted = p.at
+				}
+				lastACK, awaitingAuth = p.at, true
+				idle.Reset(idleLimit)
+			}
+		case result = <-done:
+			break upload
+		case <-idle.C:
+			t.Fatalf("PUT stalled during %s for %s (acked=%d, first=%s, remaining=%s, checkpoint windows=%s, since last ACK/start=%s)", stage, time.Since(stageStarted), parts, firstACK.Sub(started), lastACK.Sub(firstACK), checkpointWindows, time.Since(lastACK))
+		}
 	}
-	if hashes.Load() != 0 {
-		t.Fatal("hash was submitted before complete client input")
-	}
-	close(release)
-	result := <-done
+	t.Logf("PUT parts=%d, first ACK=%s, remaining ACKs=%s, checkpoint windows within upload=%s, last ACK to response=%s", parts, firstACK.Sub(started), lastACK.Sub(firstACK), checkpointWindows, time.Since(lastACK))
 	if result.err != nil {
 		t.Fatal(result.err)
 	}
-	body, _ := io.ReadAll(result.value.Body)
-	result.value.Body.Close()
 	if result.value.StatusCode != 201 {
-		t.Fatalf("stream upload: %d %s", result.value.StatusCode, body)
+		t.Fatalf("stream upload: %d %s", result.value.StatusCode, result.body)
+	}
+	if want := (len(payload) + quarkFixturePartSize - 1) / quarkFixturePartSize; parts != want {
+		t.Fatalf("PUT returned 201 after %d acknowledged parts, want %d", parts, want)
 	}
 	if hashes.Load() != 1 {
 		t.Fatal("full input hash not submitted exactly once")
@@ -109,10 +187,13 @@ func TestQuarkMemoryPipelinesHashesAfterPartsAndNeverSpools(t *testing.T) {
 		t.Fatal("stream content differs")
 	}
 	_, _, head := davRequest(t, server.URL, "HEAD", "/联通云盘-1/stream.bin", nil, nil)
-	if result.value.Header.Get("ETag") != head.Get("ETag") {
+	if etag := result.value.Header.Get("ETag"); etag == "" || etag != head.Get("ETag") {
 		t.Fatal("stream PUT validator is not final validator")
 	}
-	files, _ := os.ReadDir(fs.spool)
+	files, err := os.ReadDir(fs.spool)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, entry := range files {
 		if validSpoolName(entry.Name()) {
 			t.Fatalf("strict memory upload created a body spool: %s", entry.Name())

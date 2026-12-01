@@ -396,10 +396,14 @@ func (g *guiApp) mobileAccountDrive(a guiAccount) davDrive {
 	}
 	backup := &mobileDAVDrive{originalDAVDrive: originalDAVDrive{client: cl}, onRefresh: func(access, refresh string) error { return g.saveDAVCredential(a, access, refresh) }}
 	return &cloudChannelDrive{
-		channels: []cloudChannel{
-			{name: "移动官网", root: "/", drive: d, key: mobileWebChannel},
-			{name: "移动绑定授权", root: "root", drive: backup, key: mobileBoundChannel},
-		},
-		nodes: make(map[string]cloudChannelNode),
+		channels: mobileChannels(d, backup),
+		nodes:    make(map[string]cloudChannelNode),
+	}
+}
+
+func mobileChannels(web, bound davDrive) []cloudChannel {
+	return []cloudChannel{
+		{name: "移动官网", root: "/", drive: web, key: mobileWebChannel},
+		{name: "移动绑定授权", root: "root", drive: bound, key: mobileBoundChannel},
 	}
 }

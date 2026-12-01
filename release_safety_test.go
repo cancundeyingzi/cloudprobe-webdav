@@ -178,7 +178,7 @@ func TestReleaseOpenListConfigErrorsDoNotInitializeAnEmptyStore(t *testing.T) {
 		if _, err = g.openListConfig("account", nil, "identity"); err == nil {
 			t.Fatal("invalid OpenList config was accepted")
 		}
-		if err = g.saveOpenList("account", openListSaved{}); err == nil {
+		if err = g.saveOpenList(context.Background(), "account", openListSaved{}); err == nil {
 			t.Fatal("invalid OpenList config was overwritten")
 		}
 		after, _ := os.ReadFile(file)
@@ -191,7 +191,7 @@ func TestReleaseOpenListConfigErrorsDoNotInitializeAnEmptyStore(t *testing.T) {
 	if err := os.Mkdir(file, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.saveOpenList("account", openListSaved{}); err == nil {
+	if err := g.saveOpenList(context.Background(), "account", openListSaved{}); err == nil {
 		t.Fatal("OpenList storage read error was ignored")
 	}
 }

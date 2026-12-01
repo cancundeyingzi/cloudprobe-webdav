@@ -20,6 +20,8 @@ type davLoadState struct {
 	Retry int64  `json:"retry_after_seconds,omitempty"`
 }
 
+const davSettingsConflict = "settings_conflict"
+
 func mountRetryDelay(previous time.Duration) time.Duration {
 	if previous <= 0 {
 		return 5 * time.Second
@@ -154,7 +156,9 @@ func (d *davManager) removeAbsentMounts(accounts []guiAccount) {
 		if !active[davIdentity(a)] {
 			delete(d.attempted, key)
 			delete(d.loads, a.Key)
-			delete(d.jobs, key)
+			if d.jobs[key].State != davSettingsConflict {
+				delete(d.jobs, key)
+			}
 			delete(d.retryAt, key)
 			delete(d.retryDelay, key)
 		}
@@ -186,8 +190,16 @@ func (d *davManager) acceptMountAccount(ctx context.Context, cfg davSavedConfig,
 	next := cfg
 	next.Mounts = append(append([]davSavedMount{}, cfg.Mounts...), m)
 	next.KnownAccounts = appendUnique(append([]string{}, cfg.KnownAccounts...), id)
-	if err := validateSavedDAVMounts(next.Mounts); err != nil {
+	if err := d.replaceRunningConfig(ctx, cfg, next); err != nil {
 		return cfg, err
+	}
+	return next, nil
+}
+
+// Caller holds controlMu, which serializes in-process changes to d.config.
+func (d *davManager) replaceRunningConfig(ctx context.Context, cfg, next davSavedConfig) error {
+	if err := validateSavedDAVMounts(next.Mounts); err != nil {
+		return err
 	}
 	lockCtx, lockCancel := context.WithTimeout(ctx, 2*time.Second)
 	lease, err := lockFileWait(lockCtx, filepath.Join(d.app.data, "webdav-config.lock"))
@@ -199,25 +211,35 @@ func (d *davManager) acceptMountAccount(ctx context.Context, cfg davSavedConfig,
 		} else if !sameDAVConfig(disk, cfg) {
 			err = errors.New("挂载配置已被其他进程修改，请停止并重新启动服务")
 		} else {
-			err = writePrivateJSON(filepath.Join(d.app.data, "webdav.json"), next)
+			err = writeDAVConfig(filepath.Join(d.app.data, "webdav.json"), next)
 		}
 		lease.Close()
 	}
 	if err != nil {
-		return cfg, err
+		return err
 	}
 	d.mu.Lock()
 	d.config = next
 	d.mu.Unlock()
-	return next, nil
+	return nil
 }
 
 func (d *davManager) scheduleMount(ctx context.Context, a guiAccount, selected davSavedMount, cfg davSavedConfig, slots chan struct{}) {
 	d.mu.Lock()
 	old, attempted := d.attempted[selected.Alias]
 	state := d.jobs[selected.Alias]
+	if state.State == davSettingsConflict {
+		// A returning account still has the same rejected settings from this run.
+		if !attempted {
+			d.attempted[selected.Alias] = a
+			state.Kept = false
+			d.setLoadState(selected.Alias, a.Key, state)
+		}
+		d.mu.Unlock()
+		return
+	}
 	changed := attempted && (!reflect.DeepEqual(old.credentials, a.credentials) || !reflect.DeepEqual(old.Channels, a.Channels))
-	retryDue := state.State == "failed" && !d.retryAt[selected.Alias].IsZero() && !time.Now().Before(d.retryAt[selected.Alias])
+	retryDue := !d.retryAt[selected.Alias].IsZero() && !time.Now().Before(d.retryAt[selected.Alias])
 	if state.State == "loading" || attempted && !changed && !retryDue {
 		d.mu.Unlock()
 		return
@@ -233,7 +255,7 @@ func (d *davManager) scheduleMount(ctx context.Context, a guiAccount, selected d
 	runtime := d.transfers
 	fs := d.fs
 	d.mu.Unlock()
-	sel := davMountInput{Account: a.Key, Alias: selected.Alias, Root: selected.Root, Writable: selected.Writable, UploadStorageMode: selected.UploadStorageMode}
+	sel := davMountInput{Account: a.Key, Alias: selected.Alias, Root: selected.Root, Writable: selected.Writable, UploadStorageMode: selected.UploadStorageMode, rootProof: selected.MobileRoot}
 	d.mu.Lock()
 	if original, ok := d.mountInputs[selected.Alias]; ok {
 		sel.OpenList = original.OpenList
@@ -247,18 +269,19 @@ func (d *davManager) loadMount(ctx context.Context, a guiAccount, sel davMountIn
 	probe, cancel := context.WithTimeout(ctx, 80*time.Second)
 	defer cancel()
 	var m *davMount
+	var saved davSavedMount
 	var err error
 	if d.mountLoader != nil {
 		m, err = d.mountLoader(probe, sel, a)
 	} else if safeFilename(sel.Alias) != nil {
 		err = errors.New("挂载名称无效，请停止服务后修改")
 	} else {
-		m, _, err = d.prepareMount(probe, sel, a, cfg, runtime)
+		m, saved, err = d.prepareMount(probe, sel, a, cfg, runtime)
 	}
-	d.finishMountLoad(ctx, a, sel, m, err, fs)
+	d.finishMountLoad(ctx, a, sel, m, saved.MobileRoot, err, fs)
 }
 
-func (d *davManager) finishMountLoad(ctx context.Context, a guiAccount, sel davMountInput, m *davMount, err error, fs *davFS) {
+func (d *davManager) finishMountLoad(ctx context.Context, a guiAccount, sel davMountInput, m *davMount, verifiedRoot *mobileMountRootProof, err error, fs *davFS) {
 	d.controlMu.Lock()
 	defer d.controlMu.Unlock()
 	if ctx.Err() != nil {
@@ -267,12 +290,20 @@ func (d *davManager) finishMountLoad(ctx context.Context, a guiAccount, sel davM
 	d.app.mu.Lock()
 	current, exists := d.app.accounts[a.Key]
 	d.app.mu.Unlock()
-	if !exists || davIdentity(current) != davIdentity(a) {
+	sameAccount := exists && davIdentity(current) == davIdentity(a)
+	var conflict *openListRevisionConflict
+	rejectedSettings := sel.OpenList != nil && errors.As(err, &conflict)
+	if !sameAccount && !rejectedSettings {
 		return
+	}
+	if err == nil && verifiedRoot != nil && !reflect.DeepEqual(sel.rootProof, verifiedRoot) {
+		err = d.saveVerifiedMobileRoot(ctx, sel, m.Identity, verifiedRoot)
 	}
 	message := ""
 	if err != nil {
 		message = d.app.redactDAV(err.Error())
+	} else if m.rootProbeErr != nil {
+		message = d.app.redactDAV(m.rootProbeErr.Error())
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -283,7 +314,9 @@ func (d *davManager) finishMountLoad(ctx context.Context, a guiAccount, sel davM
 	var previous *davMount
 	if err != nil {
 		state = davLoadState{State: "failed", Error: message}
-		state.Retry = int64(mountRetryDelay(d.retryDelay[sel.Alias]).Seconds())
+		if rejectedSettings {
+			state.State = davSettingsConflict
+		}
 		for _, existing := range d.mounts {
 			if existing.Alias == sel.Alias {
 				state.Kept = true
@@ -292,14 +325,26 @@ func (d *davManager) finishMountLoad(ctx context.Context, a guiAccount, sel davM
 			}
 		}
 	}
-	d.setLoadState(sel.Alias, a.Key, state)
-	if err == nil {
+	if state.State == davSettingsConflict || err == nil && m.rootProbeErr == nil {
 		delete(d.retryAt, sel.Alias)
 		delete(d.retryDelay, sel.Alias)
 	} else {
+		state.Error = message
 		d.retryDelay[sel.Alias] = mountRetryDelay(d.retryDelay[sel.Alias])
+		state.Retry = int64(d.retryDelay[sel.Alias].Seconds())
 		d.retryAt[sel.Alias] = time.Now().Add(d.retryDelay[sel.Alias])
 	}
+	if !sameAccount {
+		// Keep the rejected intent even if this account left before its worker finished.
+		d.jobs[sel.Alias] = state
+		return
+	}
+	if err == nil && sel.OpenList != nil {
+		// A later credential refresh or native-root retry reads the saved
+		// settings instead of submitting the user's original edit again.
+		delete(d.mountInputs, sel.Alias)
+	}
+	d.setLoadState(sel.Alias, a.Key, state)
 	next := make([]*davMount, 0, len(d.mounts)+1)
 	for _, existing := range d.mounts {
 		if existing.Alias != sel.Alias {
@@ -340,8 +385,11 @@ func (d *davManager) retryMount(account string) error {
 	if d.loads[account].State == "loading" {
 		return nil
 	}
+	if state := d.loads[account]; state.State == davSettingsConflict {
+		return errors.New(state.Error)
+	}
 	for alias, a := range d.attempted {
-		if a.Key == account {
+		if a.Key == account && d.jobs[alias].State != davSettingsConflict {
 			d.retryAt[alias] = time.Now()
 		}
 	}
@@ -361,7 +409,9 @@ func (d *davManager) setLoadState(alias, account string, state davLoadState) {
 			aggregate = v
 			break
 		}
-		if v.State == "failed" {
+		if v.State == "failed" || v.Retry > 0 && aggregate.State != "failed" {
+			aggregate = v
+		} else if v.State == davSettingsConflict && aggregate.State == "mounted" && aggregate.Retry == 0 {
 			aggregate = v
 		}
 	}

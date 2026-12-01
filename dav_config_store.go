@@ -12,6 +12,19 @@ import (
 	"time"
 )
 
+const maxDAVConfigBytes = 1 << 20
+
+func writeDAVConfig(file string, cfg davSavedConfig) error {
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(b) > maxDAVConfigBytes {
+		return errors.New("WebDAV 配置超过 1 MiB，无法保存")
+	}
+	return writePrivateBytes(file, b)
+}
+
 func readDAVConfig(file string) (davSavedConfig, error) {
 	var cfg davSavedConfig
 	f, err := os.Open(file)
@@ -23,11 +36,11 @@ func readDAVConfig(file string) (davSavedConfig, error) {
 		return cfg, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	b, err := io.ReadAll(io.LimitReader(f, maxDAVConfigBytes+1))
 	if err != nil {
 		return cfg, err
 	}
-	if len(b) > 1<<20 {
+	if len(b) > maxDAVConfigBytes {
 		return cfg, errors.New("WebDAV 配置超过 1 MiB")
 	}
 	var shape map[string]json.RawMessage

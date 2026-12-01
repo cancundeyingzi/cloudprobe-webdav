@@ -27,8 +27,24 @@ func (o *davOverwrite) bindChannel(starting bool) error {
 		}
 		return nil
 	}
+	if root := drive.mountRoot; root != nil && root.nativeIDs {
+		// Older single-API journals have raw IDs. The persisted mount proof
+		// fixes their namespace even when both logins are now available.
+		key := drive.channels[root.source].key
+		if o.record.Channel != "" && o.record.Channel != key {
+			return errors.New("覆盖记录的通道与原生 ID 的挂载根不符")
+		}
+		if starting {
+			o.record.Channel = key
+		}
+		o.channel = &cloudChannelBinding{drive: drive, source: root.source}
+		return nil
+	}
 	if !wrapped || index >= len(drive.channels) {
 		return errors.New("无法从旧目标身份核对覆盖操作的通道")
+	}
+	if drive.channels[index].drive == nil || drive.mountRoot != nil && drive.mountRoot.source != index {
+		return errors.New("覆盖记录的通道与子目录挂载绑定不符或当前未启用")
 	}
 	available := drive.channels[index].key
 	expected := o.record.Channel

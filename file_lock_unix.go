@@ -3,12 +3,17 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"syscall"
 	"time"
 )
 
 const lockRetryDelay = 20 * time.Millisecond
+
+func fileLockBusy(err error) bool {
+	return errors.Is(err, syscall.EWOULDBLOCK)
+}
 
 func tryLockFile(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)

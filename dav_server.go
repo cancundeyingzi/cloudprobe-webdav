@@ -22,6 +22,7 @@ import (
 )
 
 type davMountInput struct {
+	rootProof         *mobileMountRootProof
 	UploadStorageMode string         `json:"upload_storage_mode,omitempty"`
 	OpenList          *openListInput `json:"openlist,omitempty"`
 	Account           string         `json:"account"`
@@ -42,14 +43,15 @@ type davStartInput struct {
 	Mounts            []davMountInput `json:"mounts"`
 }
 type davSavedMount struct {
-	UploadStorageMode string `json:"upload_storage_mode,omitempty"`
-	OpenListEnabled   bool   `json:"openlist_enabled,omitempty"`
-	OpenListAddress   string `json:"openlist_address,omitempty"`
-	OpenListRoot      string `json:"openlist_root,omitempty"`
-	Identity          string `json:"identity"`
-	Alias             string `json:"alias"`
-	Root              string `json:"root"`
-	Writable          bool   `json:"writable"`
+	MobileRoot        *mobileMountRootProof `json:"mobile_root,omitempty"`
+	UploadStorageMode string                `json:"upload_storage_mode,omitempty"`
+	OpenListEnabled   bool                  `json:"openlist_enabled,omitempty"`
+	OpenListAddress   string                `json:"openlist_address,omitempty"`
+	OpenListRoot      string                `json:"openlist_root,omitempty"`
+	Identity          string                `json:"identity"`
+	Alias             string                `json:"alias"`
+	Root              string                `json:"root"`
+	Writable          bool                  `json:"writable"`
 }
 type davSavedConfig struct {
 	GeneratedPassword string   `json:"generated_password,omitempty"`
@@ -887,7 +889,11 @@ func (d *davManager) prepareMount(ctx context.Context, sel davMountInput, a guiA
 	}
 	m := &davMount{UploadStorageMode: sel.UploadStorageMode, Alias: sel.Alias, Root: sel.Root, Provider: a.Provider, Writable: sel.Writable, Identity: davIdentity(a), WriteStatus: "只读挂载", health: &routeHealth{}}
 	backupKey := m.Identity + ":" + m.Alias
-	backupConfig, backupErr := g.openListConfig(backupKey, sel.OpenList, m.Identity+"\x00"+m.Root)
+	backupIdentity := m.Identity
+	if sel.OpenList == nil || sel.OpenList.Enabled {
+		backupIdentity += "\x00" + m.Root
+	}
+	backupConfig, backupErr := g.openListConfig(backupKey, sel.OpenList, backupIdentity)
 	if backupErr != nil {
 		return nil, davSavedMount{}, errors.New("读取 OpenList 备用配置失败：" + g.redactDAV(backupErr.Error()))
 	}
@@ -936,9 +942,24 @@ func (d *davManager) prepareMount(ctx context.Context, sel davMountInput, a guiA
 			m.WriteStatus = "开放接口写入受应用目录及后缀限制；尚需此账号实测"
 		}
 	}
-	// Fail before opening a port when the requested mount root cannot be listed.
+	// The listener is already serving. Verify this mount before publishing it.
 	probeCtx, cancel := context.WithTimeout(mountCtx, 40*time.Second)
-	_, e = m.drive.List(probeCtx, m.Root)
+	var rootProof *mobileMountRootProof
+	var rootErr error
+	if a.Provider == "mobile" && m.Root != "/" && m.Root != "root" {
+		rootProof, rootErr = prepareMobileSubmount(probeCtx, m, sel.rootProof)
+		if rootErr != nil && backupConfig != nil && backupConfig.Verified {
+			m.rootProbeErr = rootErr
+			m.Writable = false
+			m.WriteStatus = "移动子目录尚未核验，仅开放已验证的 OpenList 读取"
+			logDAV(mountCtx, runLogEntry{Operation: "挂载验证", Source: "移动云盘", Result: "仅备用读取", Error: cl.redact.Text(rootErr.Error())})
+		}
+	}
+	if rootErr == nil {
+		_, e = m.drive.List(probeCtx, m.Root)
+	} else {
+		e = rootErr
+	}
 	cancel()
 	primaryReadable := e == nil
 	if e != nil {
@@ -946,8 +967,8 @@ func (d *davManager) prepareMount(ctx context.Context, sel davMountInput, a guiA
 			return nil, davSavedMount{}, fmt.Errorf("挂载 %s 的目录验证失败：%s", m.Alias, cl.redact.Text(e.Error()))
 		}
 	}
-	savedMount := davSavedMount{UploadStorageMode: m.UploadStorageMode, Identity: m.Identity, Alias: m.Alias, Root: m.Root, Writable: m.Writable}
-	if backupConfig != nil {
+	savedMount := davSavedMount{UploadStorageMode: m.UploadStorageMode, Identity: m.Identity, Alias: m.Alias, Root: m.Root, Writable: sel.Writable, MobileRoot: rootProof}
+	if backupConfig != nil && backupConfig.Enabled {
 		g.mu.Lock()
 		g.rememberSecretsLocked(backupConfig.Token, backupConfig.MetaPassword)
 		g.mu.Unlock()
@@ -973,7 +994,7 @@ func (d *davManager) prepareMount(ctx context.Context, sel davMountInput, a guiA
 				backupConfig.Verified = true
 			}
 		}
-		if e = g.saveOpenList(backupKey, *backupConfig); e != nil {
+		if e = g.saveOpenList(ctx, backupKey, *backupConfig); e != nil {
 			return nil, davSavedMount{}, e
 		}
 		if !backupUnavailable {
@@ -984,13 +1005,15 @@ func (d *davManager) prepareMount(ctx context.Context, sel davMountInput, a guiA
 			if checkErr != nil {
 				return nil, davSavedMount{}, errors.New(g.redactDAV(checkErr.Error()))
 			}
-			m.WriteStatus += "；OpenList 仅作目录和下载备用，写入使用原生接口"
+			if rootErr == nil {
+				m.WriteStatus += "；OpenList 仅作目录和下载备用，写入使用原生接口"
+			}
 		} else {
 			m.WriteStatus += "；OpenList 映射未核验，本次仅使用内置读取通道"
 		}
 		savedMount.OpenListEnabled, savedMount.OpenListAddress, savedMount.OpenListRoot = true, backup.cfg.Address, backup.cfg.Root
-	} else if sel.OpenList != nil && !sel.OpenList.Enabled {
-		if e = g.saveOpenList(backupKey, openListSaved{Identity: m.Identity}); e != nil {
+	} else if backupConfig != nil {
+		if e = g.saveOpenList(ctx, backupKey, *backupConfig); e != nil {
 			return nil, davSavedMount{}, e
 		}
 	}

@@ -414,7 +414,7 @@ func (g *guiApp) openListConfig(key string, in *openListInput, identity string) 
 		return &previous, nil
 	}
 	if !in.Enabled {
-		return nil, nil
+		return &openListSaved{Identity: identity, Revision: revision, expectedRevision: &revision}, nil
 	}
 	copy := *in
 	if copy.Token == "" && copy.Address == previous.Address {
@@ -424,14 +424,42 @@ func (g *guiApp) openListConfig(key string, in *openListInput, identity string) 
 	verified := previous.Verified && previous.Identity == identity && previous.Address == copy.Address && previous.Root == copy.Root && previous.Token == copy.Token && previous.MetaPassword == copy.MetaPassword
 	return &openListSaved{openListInput: copy, Identity: identity, Verified: verified, Revision: revision, expectedRevision: &revision}, nil
 }
-func (g *guiApp) saveOpenList(key string, cfg openListSaved) error {
+
+const openListLockTimeout = 15 * time.Second
+
+type openListRevisionConflict struct {
+	expected, current uint64
+}
+
+func (e *openListRevisionConflict) Error() string {
+	return fmt.Sprintf("此 OpenList 挂载配置已被另一实例修改（原版本 %d，当前版本 %d）。请停止 WebDAV，刷新并重新提交设置。", e.expected, e.current)
+}
+
+func lockOpenListConfig(ctx context.Context, path string) (*os.File, error) {
+	ctx, cancel := context.WithTimeout(ctx, openListLockTimeout)
+	defer cancel()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		file, err := tryLockFile(path)
+		if !fileLockBusy(err) {
+			return file, err
+		}
+		if err := davWait(ctx, lockRetryDelay); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (g *guiApp) saveOpenList(ctx context.Context, key string, cfg openListSaved) error {
 	file := g.data + string(os.PathSeparator) + "openlist-config.bin"
 	if err := os.MkdirAll(g.data, 0700); err != nil {
 		return err
 	}
-	lease, err := lockFileWait(context.Background(), file+".lock")
+	lease, err := lockOpenListConfig(ctx, file+".lock")
 	if err != nil {
-		return fmt.Errorf("OpenList 配置正在保存，请稍后重试：%w", err)
+		return fmt.Errorf("获取 OpenList 配置锁失败：%w", err)
 	}
 	defer lease.Close()
 	all := map[string]openListSaved{}
@@ -450,7 +478,7 @@ func (g *guiApp) saveOpenList(key string, cfg openListSaved) error {
 		return fmt.Errorf("读取 OpenList 凭据失败，保留原文件：%w", e)
 	}
 	if cfg.expectedRevision != nil && all[key].Revision != *cfg.expectedRevision {
-		return errors.New("此 OpenList 挂载配置已被另一实例修改，请刷新后重试；未覆盖最新配置")
+		return &openListRevisionConflict{expected: *cfg.expectedRevision, current: all[key].Revision}
 	}
 	cfg.Revision = all[key].Revision + 1
 	all[key] = cfg

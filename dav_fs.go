@@ -19,13 +19,15 @@ import (
 )
 
 type davMount struct {
-	UploadStorageMode string `json:"upload_storage_mode,omitempty"`
-	Alias             string `json:"alias"`
-	Root              string `json:"root"`
-	Provider          string `json:"provider"`
-	Writable          bool   `json:"writable"`
-	WriteStatus       string `json:"write_status"`
-	Identity          string `json:"-"`
+	rootProbeErr      error    // A verified OpenList view can serve reads while the native root is rechecked.
+	accountReadDrive  davDrive // Account-wide browsing uses its own directory index for a mobile submount.
+	UploadStorageMode string   `json:"upload_storage_mode,omitempty"`
+	Alias             string   `json:"alias"`
+	Root              string   `json:"root"`
+	Provider          string   `json:"provider"`
+	Writable          bool     `json:"writable"`
+	WriteStatus       string   `json:"write_status"`
+	Identity          string   `json:"-"`
 	drive             davDrive
 	health            *routeHealth
 	writeMu           sync.RWMutex
@@ -786,8 +788,9 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 	if size < 0 {
 		return davCloudError(d.ctx, errors.New("无法读取上传文件长度"))
 	}
-	if e := d.checkUploadTarget(old); e != nil {
-		return e
+	old, err = d.verifiedUploadTarget(old)
+	if err != nil {
+		return err
 	}
 	var e error
 	backupName := ""
