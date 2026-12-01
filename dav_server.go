@@ -86,7 +86,6 @@ type davManager struct {
 	mountLoader       func(context.Context, davMountInput, guiAccount) (*davMount, error)
 	mountInputs       map[string]davMountInput
 	fs                *davFS
-	serviceContext    context.Context
 	generatedPassword string
 	loads             map[string]davLoadState
 	attempted         map[string]guiAccount
@@ -95,8 +94,9 @@ type davManager struct {
 	controlMu        sync.RWMutex
 	mu               sync.Mutex
 	app              *guiApp
-	server           *http.Server
-	cancel           context.CancelFunc
+	run              *davServerRun
+	spoolBudget      *spoolBudget // Owned by the manager across listener restarts.
+	overwrites       *overwriteJournal
 	config           davSavedConfig
 	mounts           []*davMount
 	urls             []string
@@ -154,7 +154,7 @@ func (d *davManager) Status() map[string]any {
 		}
 		d.app.mu.Unlock()
 	}
-	return map[string]any{"generated_password": d.generatedPassword, "account_loads": cloneLoadStates(d.loads), "running": d.server != nil, "listen": d.config.Listen, "port": d.config.Port, "username": d.config.Username, "has_password": d.config.PasswordHash != "", "max_upload_mib": d.config.MaxUploadMiB, "upload_concurrency": uploadConcurrency(d.config.UploadConcurrency), "upload_mode": uploadMode(d.config.UploadMode), "transfer_settings": d.config.transferOptions.defaults(), "transfer_queues": d.transfers.status(), "urls": append([]string{}, d.urls...), "mounts": mounts, "saved_mounts": saved, "activity": append([]davActivity{}, d.activity...), "active": d.active, "last_error": d.lastError, "config_error": d.configError}
+	return map[string]any{"generated_password": d.generatedPassword, "account_loads": cloneLoadStates(d.loads), "running": d.run != nil, "listen": d.config.Listen, "port": d.config.Port, "username": d.config.Username, "has_password": d.config.PasswordHash != "", "max_upload_mib": d.config.MaxUploadMiB, "upload_concurrency": uploadConcurrency(d.config.UploadConcurrency), "upload_mode": uploadMode(d.config.UploadMode), "transfer_settings": d.config.transferOptions.defaults(), "transfer_queues": d.transfers.status(), "urls": append([]string{}, d.urls...), "mounts": mounts, "saved_mounts": saved, "activity": append([]davActivity{}, d.activity...), "active": d.active, "last_error": d.lastError, "config_error": d.configError}
 }
 func (d *davManager) Stop() {
 	if d == nil {
@@ -163,18 +163,11 @@ func (d *davManager) Stop() {
 	d.controlMu.Lock()
 	defer d.controlMu.Unlock()
 	d.mu.Lock()
-	s, c := d.server, d.cancel
-	d.server = nil
-	d.cancel = nil
+	run := d.run
+	d.run = nil
 	d.mu.Unlock()
-	if c != nil {
-		c()
-	}
-	if s != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-		_ = s.Shutdown(ctx)
-		_ = s.Close()
+	if run != nil {
+		run.stop()
 	}
 }
 func (d *davManager) Start(ctx context.Context, in davStartInput) (map[string]any, error) {
@@ -185,7 +178,7 @@ func (d *davManager) Start(ctx context.Context, in davStartInput) (map[string]an
 	}
 	d.mu.Lock()
 	previous := d.config
-	running := d.server != nil
+	running := d.run != nil
 	configError := d.configError
 	d.mu.Unlock()
 	if running {
@@ -310,7 +303,7 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	started := time.Now()
-	state := &davRequestState{method: r.Method, contentLength: r.ContentLength, externalRange: r.Header.Get("Range") != ""}
+	state := &davRequestState{method: r.Method, contentLength: r.ContentLength, copySize: -1, externalRange: r.Header.Get("Range") != ""}
 	r = r.WithContext(context.WithValue(r.Context(), davRequestKey{}, state))
 	var runtime *runtimeLog
 	if s.manager != nil && s.manager.app != nil {
@@ -331,7 +324,7 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
 		localAddress = addr.String()
 	}
-	state.finish = func(success bool) error { return s.fs.finishBackups(r.Context(), state, success) }
+	state.finish = func(success bool) error { return s.fs.finishOverwrite(r.Context(), state, success) }
 	rw := &davResponse{ResponseWriter: w, state: state, head: r.Method == "HEAD", redact: s.redact, inbound: inbound}
 	rw.Header().Set("X-Content-Type-Options", "nosniff")
 	rw.Header().Set("Cache-Control", "no-cache")
@@ -434,6 +427,7 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		srcPath := strings.TrimPrefix(r.URL.Path, "/dav")
 		dstPath := strings.TrimPrefix(dest.Path, "/dav")
+		state.source, _ = davPath(srcPath)
 		state.destination, _ = davPath(dstPath)
 		if r.Header.Get("Overwrite") == "" {
 			r.Header.Set("Overwrite", "T")
@@ -444,8 +438,8 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(rw, "暂不支持跨挂载复制或移动", 501)
 			return
 		}
-		if dstPath == srcPath || strings.HasPrefix(strings.TrimRight(dstPath, "/"), strings.TrimRight(srcPath, "/")+"/") {
-			http.Error(rw, "目标不能是源路径或源目录内部", 403)
+		if pathsOverlap(state.source, state.destination) {
+			http.Error(rw, "源和目标不能相同或互为祖先", 403)
 			return
 		}
 	}
@@ -600,7 +594,13 @@ func (w *davResponse) WriteHeader(code int) {
 		finish := w.state.finish
 		w.state.finish = nil
 		if e := finish(code >= 200 && code < 300 && w.state.err == nil && !w.state.aborted); e != nil {
-			w.state.err = &davUpstreamError{Message: e.Error(), Err: e}
+			var local *davStatusError
+			if errors.As(w.state.err, &local) {
+				joined := errors.Join(w.state.err, e)
+				w.state.err = &davStatusError{Code: local.Code, Message: joined.Error(), Err: joined}
+			} else {
+				w.state.err = &davUpstreamError{Message: e.Error(), Err: e}
+			}
 		}
 	}
 	if w.state.err != nil {

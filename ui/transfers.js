@@ -14,6 +14,8 @@ const transferFields = [
   ['upload_recovery_tries','连续无效次数 Y',3,1,100,1,'recovery-fields','recovery'],
   ['upload_memory_mib','单文件正文缓存上限（MiB）',32,5,1024,1,'memory-fields'],
   ['total_upload_memory_mib','全部上传正文内存上限（MiB）',128,5,4096,1,'memory-fields'],
+  ['upload_spool_mib','磁盘暂存总上限（MiB，0 为自动）',0,0,4194304,1,'memory-fields'],
+  ['upload_spool_min_free_mib','暂存卷最低剩余空间（MiB）',512,1,1048576,1,'memory-fields'],
   ['upload_prefetch_mib','提前接收目标（MiB）',10,1,1024,1,'memory-fields']
 ];
 const transferModes = [

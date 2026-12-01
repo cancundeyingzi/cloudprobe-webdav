@@ -127,6 +127,46 @@ func configureDAVMounts(in *davStartInput, cfg *davSavedConfig, previous davSave
 	return validateSavedDAVMounts(cfg.Mounts)
 }
 
+type davServerRun struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	listener net.Listener
+	server   *http.Server
+	done     chan struct{}
+	err      error // Published by closing done.
+}
+
+func (run *davServerRun) stop() {
+	run.cancel()
+	// The instance owns the socket even before net/http registers it.
+	_ = run.listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := run.server.Shutdown(ctx); err != nil {
+		_ = run.server.Close()
+	}
+	<-run.done
+}
+
+func (d *davManager) serveDAV(run *davServerRun) {
+	err := run.server.Serve(run.listener)
+	unexpected := run.ctx.Err() == nil
+	run.cancel()
+	if unexpected {
+		_ = run.server.Close()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	run.err = err
+	if d.run == run {
+		d.run = nil
+		if unexpected && !errors.Is(err, http.ErrServerClosed) {
+			d.lastError = d.app.redactDAV(err.Error())
+		}
+	}
+	close(run.done)
+}
+
 func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) error {
 	g := d.app
 	transfers := newTransferRuntime(cfg.transferOptions)
@@ -136,7 +176,17 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) erro
 	if e != nil {
 		return e
 	}
-	fs := &davFS{mounts: mounts, spool: filepath.Join(g.data, "webdav-spool"), maxUpload: in.MaxUploadMiB << 20, transfers: transfers}
+	spool := filepath.Join(g.data, "webdav-spool")
+	if d.spoolBudget == nil {
+		d.spoolBudget = &spoolBudget{dir: spool, available: diskAvailable}
+	}
+	if d.overwrites == nil {
+		d.overwrites = openOverwriteJournal(filepath.Join(g.data, "webdav-overwrites"))
+		if d.overwrites.loadErr != nil {
+			g.event("WebDAV 覆盖恢复记录读取失败，已暂停写入：" + g.redactDAV(d.overwrites.loadErr.Error()))
+		}
+	}
+	fs := &davFS{mounts: mounts, spool: spool, spoolBudget: d.spoolBudget, overwrites: d.overwrites, maxUpload: in.MaxUploadMiB << 20, transfers: transfers}
 	handler := &webdav.Handler{Prefix: "/dav", FileSystem: fs, LockSystem: webdav.NewMemLS(), Logger: func(r *http.Request, err error) {
 		if state := davState(r.Context()); state != nil && state.err == nil && err != nil {
 			state.err = err
@@ -144,7 +194,13 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) erro
 	}}
 	serviceCtx, cancel := context.WithCancel(context.Background())
 	service := &davService{manager: d, fs: fs, handler: handler, username: cfg.Username, salt: cfg.Salt, passwordHash: cfg.PasswordHash}
-	server := &http.Server{Handler: service, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10, BaseContext: func(net.Listener) context.Context { return serviceCtx }}
+	ready := make(chan struct{})
+	server := &http.Server{Handler: service, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
+	server.BaseContext = func(net.Listener) context.Context {
+		// Serve registers the listener before calling BaseContext.
+		close(ready)
+		return serviceCtx
+	}
 	server.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
 		return context.WithValue(ctx, davIncomingConnectionKey{}, "webdav-"+randomKey()[:10])
 	}
@@ -153,10 +209,29 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) erro
 		listener.Close()
 		return e
 	}
+	spoolMiB := cfg.UploadSpoolMiB
+	if spoolMiB == 0 {
+		spoolMiB = max(20480, cfg.MaxUploadMiB)
+	}
+	if err := fs.spoolBudget.configure(spoolMiB<<20, cfg.UploadSpoolMinFreeMiB<<20); err != nil {
+		g.event("WebDAV 磁盘暂存对账失败：" + g.redactDAV(err.Error()))
+	}
+	run := &davServerRun{ctx: serviceCtx, cancel: cancel, listener: listener, server: server, done: make(chan struct{})}
+	go d.serveDAV(run)
+	select {
+	case <-run.done:
+		return run.err
+	case <-ready:
+	}
 	d.mu.Lock()
+	select {
+	case <-run.done:
+		d.mu.Unlock()
+		return run.err
+	default:
+	}
 	d.config = cfg
 	d.fs = fs
-	d.serviceContext = serviceCtx
 	d.mountInputs = map[string]davMountInput{}
 	for _, sel := range in.Mounts {
 		d.mountInputs[sel.Alias] = sel
@@ -174,20 +249,12 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) erro
 	}
 	d.transfers = transfers
 	d.mounts = mounts
-	d.server = server
-	d.cancel = cancel
+	d.run = run
 	d.urls = davURLs(in.Listen, in.Port)
 	d.lastError = ""
 	d.mu.Unlock()
-	go func() {
-		e := server.Serve(listener)
-		if e != nil && e != http.ErrServerClosed {
-			d.mu.Lock()
-			d.lastError = e.Error()
-			d.mu.Unlock()
-		}
-	}()
 	go d.watchMounts(serviceCtx)
+	go d.watchOverwriteRecovery(serviceCtx, fs)
 	g.event(fmt.Sprintf("WebDAV 已启动，挂载 %d 个云盘", len(mounts)))
 	return nil
 }

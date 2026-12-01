@@ -1,11 +1,39 @@
 package main
 
-import "context"
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path"
+	"slices"
+	"strings"
+	"time"
+)
 
-// Absence used for rollback must come from the native namespace, never a
-// read-only fallback or the short-lived DAV directory cache.
-func (b davBackup) nativeDrive() davDrive {
-	d := b.mount.drive
+type davOverwrite struct {
+	mount       *davMount
+	journal     *overwriteJournal
+	record      overwriteRecord
+	copyEntries map[string]overwriteObject
+}
+
+const (
+	overwriteCheckTimeout = 8 * time.Second
+	overwriteTreeTimeout  = 80 * time.Second
+	maxOverwriteEntries   = 50000
+)
+
+func nativeOverwriteID(id string) bool {
+	return id != "" && id != "virtual-root" && !strings.HasPrefix(id, "openlist:")
+}
+
+// Names and absences used for a mutation must come from the native namespace.
+func nativeDAVDrive(d davDrive) davDrive {
 	for {
 		fallback, ok := d.(*backupDAVDrive)
 		if !ok {
@@ -15,14 +43,393 @@ func (b davBackup) nativeDrive() davDrive {
 	}
 }
 
-func (b davBackup) snapshot(ctx context.Context) (target, backup *davEntry, err error) {
-	entries, err := b.nativeDrive().List(directoryLogContext(ctx), b.parent)
+func overwriteIdentity(entry davEntry) overwriteObject {
+	tag, _ := (davInfo{entry}).ETag(context.Background())
+	return overwriteObject{ID: entry.ID, ETag: tag, Directory: entry.Directory}
+}
+
+func (o overwriteObject) identifies(entry *davEntry) bool {
+	return entry != nil && nativeOverwriteID(o.ID) && o.ID == entry.ID && o.Directory == entry.Directory
+}
+
+func (o overwriteObject) matches(entry *davEntry) bool {
+	return o.identifies(entry) && o.ETag == overwriteIdentity(*entry).ETag
+}
+
+func (o overwriteObject) ownsCopy(entry *davEntry) bool {
+	// The contents of a newly created directory change as recursive COPY runs.
+	// A matching root is sufficient to set it aside, preserving all children.
+	if o.Directory {
+		return o.identifies(entry)
+	}
+	return o.matches(entry)
+}
+
+// A directory entry's tag need not change when a child is added or replaced.
+func overwriteTreeVersion(ctx context.Context, drive davDrive, id string) (string, error) {
+	digest := sha256.New()
+	encode := json.NewEncoder(digest)
+	err := walkOverwriteTree(ctx, drive, id, func(name string, entry davEntry) error {
+		return encode.Encode([]any{name, overwriteIdentity(entry)})
+	})
 	if err != nil {
-		return nil, nil, err
+		return "", err
 	}
-	target, err = uniqueNamedEntry(entries, b.entry.Name)
-	if err == nil {
-		backup, err = uniqueNamedEntry(entries, b.backupName)
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func walkOverwriteTree(ctx context.Context, drive davDrive, id string, visit func(string, davEntry) error) error {
+	ctx, cancel := context.WithTimeout(ctx, overwriteTreeTimeout)
+	defer cancel()
+	type folder struct{ id, path string }
+	queue := []folder{{id: id, path: "/"}}
+	seen := map[string]bool{id: true}
+	left := maxOverwriteEntries
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		parent := queue[0]
+		queue = queue[1:]
+		entries, err := drive.List(directoryLogContext(ctx), parent.id)
+		if err != nil {
+			return err
+		}
+		left -= len(entries)
+		if left < 0 {
+			return errors.New("目录超过 50000 项核验上限")
+		}
+		slices.SortFunc(entries, func(a, b davEntry) int { return strings.Compare(a.Name, b.Name) })
+		for i, entry := range entries {
+			if !nativeOverwriteID(entry.ID) || !validCopyChildName(entry.Name) || i > 0 && entry.Name == entries[i-1].Name {
+				return errors.New("目录包含无法核验的对象、名称或同名条目")
+			}
+			name := path.Join(parent.path, entry.Name)
+			if entry.Directory {
+				if seen[entry.ID] {
+					return errors.New("无法核验重复目录身份")
+				}
+				seen[entry.ID] = true
+				queue = append(queue, folder{entry.ID, name})
+			}
+			if err := visit(name, entry); err != nil {
+				return err
+			}
+		}
 	}
-	return target, backup, err
+	return nil
+}
+
+func validCopyChildName(name string) bool {
+	clean, err := davPath(name)
+	return err == nil && name != "" && clean == "/"+name && !strings.Contains(name, "/")
+}
+
+func relativeDAVPath(m *davMount, clean string) (string, bool) {
+	root := "/" + m.Alias
+	if clean == root {
+		return "/", true
+	}
+	if strings.HasPrefix(clean, root+"/") {
+		return clean[len(root):], true
+	}
+	return "", false
+}
+
+type overwriteSnapshot struct {
+	target  *davEntry
+	backup  *davEntry
+	partial *davEntry
+}
+
+func (o *davOverwrite) snapshot(ctx context.Context) (overwriteSnapshot, error) {
+	r := o.record
+	entries, err := nativeDAVDrive(o.mount.drive).List(directoryLogContext(ctx), r.Target.Parent)
+	if err != nil {
+		return overwriteSnapshot{}, err
+	}
+	var s overwriteSnapshot
+	for _, item := range []struct {
+		name string
+		dst  **davEntry
+	}{{path.Base(r.Target.Path), &s.target}, {r.Backup, &s.backup}, {r.Partial, &s.partial}} {
+		it, err := uniqueNamedEntry(entries, item.name)
+		if err != nil {
+			return overwriteSnapshot{}, err
+		}
+		if it != nil {
+			it.Parent = r.Target.Parent
+		}
+		*item.dst = it
+	}
+	return s, nil
+}
+
+func (o *davOverwrite) save(r overwriteRecord) error {
+	if err := o.journal.save(r, false); err != nil {
+		return err
+	}
+	o.record = r
+	return nil
+}
+
+func (o *davOverwrite) setPhase(phase string) error {
+	if o.record.Phase == phase {
+		return nil
+	}
+	r := o.record
+	r.Phase = phase
+	return o.save(r)
+}
+
+func (o *davOverwrite) error(err error) error {
+	return fmt.Errorf("覆盖操作 %s（目标 %s，备份 %s）：%w", o.record.ID, "/"+o.mount.Alias+o.record.Target.Path, o.record.Backup, err)
+}
+
+func (f *davFS) backUpOverwrite(ctx context.Context, s *davRequestState, target davNode) error {
+	next, err := f.prepareOverwrite(ctx, s, target)
+	if err != nil {
+		return err
+	}
+	s.overwrite = next
+	defer f.invalidate(target.mount)
+	original := target.entry
+	original.Parent = target.parent
+	moveErr := target.mount.drive.Move(ctx, original, "", next.record.Backup)
+	if moveErr != nil && channelMayRetry(moveErr) {
+		if err := next.journal.remove(next.record.ID); err != nil {
+			return davCloudError(ctx, next.error(errors.Join(moveErr, err)))
+		}
+		s.overwrite = nil
+		return davCloudError(ctx, moveErr)
+	}
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), overwriteCheckTimeout)
+	defer cancel()
+	snapshot, err := next.snapshot(check)
+	if err != nil || snapshot.target != nil || !next.record.Original.matches(snapshot.backup) || snapshot.partial != nil {
+		return davCloudError(ctx, next.error(errors.Join(errors.New("目标备份结果未确认"), moveErr, err)))
+	}
+	if err := next.setPhase(overwriteBackedUp); err != nil {
+		return davSpoolError(ctx, next.error(err))
+	}
+	return ctx.Err()
+}
+
+func (f *davFS) prepareOverwrite(ctx context.Context, s *davRequestState, target davNode) (*davOverwrite, error) {
+	source, err := f.lookup(ctx, s.source)
+	if err != nil {
+		return nil, err
+	}
+	m := target.mount
+	src, srcOK := relativeDAVPath(m, s.source)
+	dst, dstOK := relativeDAVPath(m, s.destination)
+	if !srcOK || !dstOK || source.mount != m || !nativeOverwriteID(target.entry.ID) ||
+		s.method == "MOVE" && !nativeOverwriteID(source.entry.ID) {
+		return nil, davLocalError(ctx, http.StatusConflict, "无法核对覆盖操作的源目标身份")
+	}
+	r := overwriteRecord{
+		Version:  1,
+		ID:       randomKey(),
+		Mount:    mountForOverwrite(m),
+		Method:   s.method,
+		Phase:    overwritePrepared,
+		Source:   overwriteLocation{Path: src, Parent: source.parent},
+		Target:   overwriteLocation{Path: dst, Parent: target.parent},
+		From:     overwriteIdentity(source.entry),
+		Original: overwriteIdentity(target.entry),
+	}
+	r.Backup, r.Partial = overwriteNames(r.ID, dst)
+	o := &davOverwrite{journal: f.overwrites, mount: m, record: r}
+	parent, err := overwriteParent(ctx, m, r.Target)
+	if err != nil || parent != r.Target.Parent {
+		return nil, davCloudError(ctx, o.error(errors.Join(errors.New("覆盖前目标父目录无法核验"), err)))
+	}
+	snapshot, err := o.snapshot(ctx)
+	if err != nil || !r.Original.matches(snapshot.target) || snapshot.backup != nil || snapshot.partial != nil {
+		return nil, davCloudError(ctx, o.error(errors.Join(errors.New("覆盖前的目标或暂存名称发生变化"), err)))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.Original.Directory {
+		r.BackupTree, err = overwriteTreeVersion(ctx, nativeDAVDrive(m.drive), r.Original.ID)
+		if err != nil {
+			return nil, davCloudError(ctx, o.error(fmt.Errorf("核对旧目录失败：%w", err)))
+		}
+		o.record = r
+		// Traversing a directory can take time. Check the target again just
+		// before journaling its rename.
+		snapshot, err = o.snapshot(ctx)
+		if err != nil || !r.Original.matches(snapshot.target) || snapshot.backup != nil || snapshot.partial != nil {
+			return nil, davCloudError(ctx, o.error(errors.Join(errors.New("覆盖前的目标或暂存名称发生变化"), err)))
+		}
+	}
+	if err := o.journal.save(r, true); err != nil {
+		return nil, davSpoolError(ctx, o.error(err))
+	}
+	return o, nil
+}
+
+func overwriteCopyAt(ctx context.Context, name string) *davOverwrite {
+	state := davState(ctx)
+	if state == nil || state.overwrite == nil || state.method != "COPY" || name != state.destination {
+		return nil
+	}
+	return state.overwrite
+}
+
+func stagedCopy(ctx context.Context, name string) *davOverwrite {
+	state := davState(ctx)
+	if state == nil || state.overwrite == nil || state.overwrite.copyEntries == nil {
+		return nil
+	}
+	if name == state.destination || strings.HasPrefix(name, state.destination+"/") {
+		return state.overwrite
+	}
+	return nil
+}
+
+func (o *davOverwrite) copyPath(name string) string {
+	target := "/" + o.mount.Alias + o.record.Target.Path
+	if name == target {
+		return "/"
+	}
+	return strings.TrimPrefix(name, target)
+}
+
+func (o *davOverwrite) lookupStaged(ctx context.Context, name string) (davNode, error) {
+	rel := o.copyPath(name)
+	parent, base := o.record.Target.Parent, o.record.Partial
+	if rel != "/" {
+		base = path.Base(rel)
+		dir := o.copyEntries[path.Dir(rel)]
+		if !dir.Directory || !nativeOverwriteID(dir.ID) {
+			return davNode{}, davLocalError(ctx, http.StatusConflict, "复制暂存父目录尚未核验")
+		}
+		parent = dir.ID
+	}
+	entries, err := nativeDAVDrive(o.mount.drive).List(directoryLogContext(ctx), parent)
+	if err != nil {
+		return davNode{}, davCloudError(ctx, err)
+	}
+	it, err := uniqueNamedEntry(entries, base)
+	if err != nil {
+		return davNode{}, davCloudError(ctx, err)
+	}
+	if expected, created := o.copyEntries[rel]; created && !expected.ownsCopy(it) {
+		return davNode{}, davLocalError(ctx, http.StatusConflict, "复制暂存对象已变化")
+	}
+	if it == nil {
+		return davNode{}, os.ErrNotExist
+	}
+	it.Parent = parent
+	return davNode{entry: *it, mount: o.mount, parent: parent}, nil
+}
+
+func recordCopiedChild(ctx context.Context, name string, entry davEntry) error {
+	o := stagedCopy(ctx, name)
+	if o == nil {
+		return nil
+	}
+	if len(o.copyEntries)-1 >= maxOverwriteEntries {
+		return davLocalError(ctx, http.StatusInsufficientStorage, "复制目录超过 50000 项核验上限")
+	}
+	o.copyEntries[o.copyPath(name)] = overwriteIdentity(entry)
+	return nil
+}
+
+func (o *davOverwrite) saveCopyResult(ctx context.Context, entry davEntry, phase string) error {
+	r := o.record
+	r.Result = overwriteIdentity(entry)
+	r.Phase = phase
+	if err := o.save(r); err != nil {
+		return davSpoolError(ctx, o.error(err))
+	}
+	return nil
+}
+
+func (f *davFS) stageOverwriteDirectory(ctx context.Context, o *davOverwrite) error {
+	r := o.record
+	created, err := o.mount.drive.Mkdir(ctx, r.Target.Parent, r.Partial)
+	f.invalidate(o.mount)
+	if err != nil {
+		return davCloudError(ctx, err)
+	}
+	s, err := o.snapshot(ctx)
+	if err != nil || s.target != nil || !r.Original.matches(s.backup) || !overwriteIdentity(created).identifies(s.partial) {
+		return davCloudError(ctx, o.error(errors.Join(errors.New("无法核验复制暂存目录或空目标"), err)))
+	}
+	if err := o.saveCopyResult(ctx, *s.partial, overwriteBackedUp); err != nil {
+		return err
+	}
+	o.copyEntries = map[string]overwriteObject{"/": o.record.Result}
+	return nil
+}
+
+func (o *davOverwrite) publishStagedDirectory(ctx context.Context) error {
+	drive := nativeDAVDrive(o.mount.drive)
+	matched := 1 // The root is checked separately by the native directory snapshot.
+	if err := walkOverwriteTree(ctx, drive, o.record.Result.ID, func(name string, entry davEntry) error {
+		if !o.copyEntries[name].ownsCopy(&entry) {
+			return davLocalError(ctx, http.StatusConflict, "暂存目录包含未确认或已被修改的子项")
+		}
+		matched++
+		return nil
+	}); err != nil {
+		return err
+	}
+	if matched != len(o.copyEntries) {
+		return davLocalError(ctx, http.StatusConflict, "暂存目录缺少已复制的子项")
+	}
+	r := o.record
+	parent, err := overwriteParent(ctx, o.mount, r.Target)
+	if err != nil || parent != r.Target.Parent {
+		return errors.Join(errors.New("目标父目录已变化或无法核验"), err)
+	}
+	s, err := o.snapshot(ctx)
+	if err != nil || s.target != nil || !r.Result.identifies(s.partial) || !r.Original.matches(s.backup) {
+		return errors.Join(davLocalError(ctx, http.StatusConflict, "复制提交前目标、备份或暂存目录发生变化"), err)
+	}
+	if err := o.saveCopyResult(ctx, *s.partial, overwritePublishing); err != nil {
+		return err
+	}
+	s, err = o.snapshot(ctx)
+	if err != nil || s.target != nil || !r.Result.identifies(s.partial) || !r.Original.matches(s.backup) {
+		return errors.Join(davLocalError(ctx, http.StatusConflict, "复制提交前目标、备份或暂存目录发生变化"), err, o.setPhase(overwriteBackedUp))
+	}
+	moveErr := o.mount.drive.Move(ctx, *s.partial, "", path.Base(r.Target.Path))
+	s, err = o.snapshot(ctx)
+	if err != nil || s.partial != nil || !o.record.Result.identifies(s.target) || !r.Original.matches(s.backup) {
+		return davCloudError(ctx, o.error(errors.Join(errors.New("无法核验新目录已到达目标"), moveErr, err, o.resetRejectedCopy(moveErr))))
+	}
+	return o.saveCopyResult(ctx, *s.target, overwriteBackedUp)
+}
+
+func (o *davOverwrite) resetRejectedCopy(err error) error {
+	if err != nil && channelMayRetry(err) {
+		return o.setPhase(overwriteBackedUp)
+	}
+	return nil
+}
+
+func (f *davFS) finishOverwrite(ctx context.Context, state *davRequestState, success bool) error {
+	o := state.overwrite
+	if o == nil {
+		return nil
+	}
+	var publishErr error
+	if success && o.copyEntries != nil {
+		publishErr = o.publishStagedDirectory(ctx)
+		success = publishErr == nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.record.reconcileTimeout())
+	defer cancel()
+	defer f.invalidate(o.mount)
+	if err := o.reconcile(cleanup, success); err != nil {
+		return o.error(errors.Join(publishErr, err))
+	}
+	if publishErr != nil {
+		return o.error(publishErr)
+	}
+	return nil
 }

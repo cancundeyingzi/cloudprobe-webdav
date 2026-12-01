@@ -257,7 +257,7 @@ func TestTerminationResetDuringPendingCommitMustPreserveRecovery(t *testing.T) {
 	if _, e := os.Stat(cp.file); e != nil {
 		t.Fatal("unresolved transaction record lost", e)
 	}
-	g.dav = &davManager{server: server.Config, mounts: fs.mounts}
+	g.dav = &davManager{run: &davServerRun{server: server.Config}, mounts: fs.mounts}
 	if w := lifecycleRequest(g, "reset", cp.data.Key); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}

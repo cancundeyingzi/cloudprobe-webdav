@@ -35,6 +35,8 @@ type davFS struct {
 	mountMu      sync.RWMutex
 	mounts       []*davMount
 	spool        string
+	spoolBudget  *spoolBudget
+	overwrites   *overwriteJournal
 	maxUpload    int64
 	cacheMu      sync.Mutex
 	dirCache     davDirCache
@@ -85,18 +87,13 @@ type davRequestState struct {
 	aborted       bool
 	bodyBytes     int64
 	contentLength int64
+	copySize      int64
 	method        string
+	source        string
 	destination   string
-	backups       []davBackup
-	created       map[string]string
+	overwrite     *davOverwrite
 	finish        func(bool) error
 	externalRange bool
-}
-
-type davBackup struct {
-	mount                      *davMount
-	entry                      davEntry
-	parent, target, backupName string
 }
 
 func davState(ctx context.Context) *davRequestState {
@@ -132,6 +129,9 @@ func (f *davFS) lookup(ctx context.Context, name string) (davNode, error) {
 	clean, e := davPath(name)
 	if e != nil {
 		return davNode{}, e
+	}
+	if copy := stagedCopy(ctx, clean); copy != nil {
+		return copy.lookupStaged(ctx, clean)
 	}
 	if clean == "/" {
 		return davNode{entry: davEntry{Item: Item{ID: "virtual-root", Name: "/", Directory: true}}, virtual: true}, nil
@@ -265,19 +265,22 @@ func (f *davFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error 
 	} else if !os.IsNotExist(e) {
 		return e
 	}
+	clean, _ := davPath(name)
+	if overwrite := overwriteCopyAt(ctx, clean); overwrite != nil {
+		if overwrite.mount != p.mount || overwrite.record.Target.Parent != p.entry.ID {
+			return davLocalError(ctx, http.StatusConflict, "复制目标的父目录已变化")
+		}
+		return f.stageOverwriteDirectory(ctx, overwrite)
+	}
 	created, e := p.mount.drive.Mkdir(ctx, p.entry.ID, base)
 	f.invalidate(p.mount)
 	if e != nil {
 		return davCloudError(ctx, e)
 	}
-	if s := davState(ctx); s != nil {
-		if s.created == nil {
-			s.created = map[string]string{}
-		}
-		clean, _ := davPath(name)
-		s.created[clean] = created.ID
+	if err := f.verify(ctx, p.mount, p.entry.ID, base, -1, created); err != nil {
+		return err
 	}
-	return f.verify(ctx, p.mount, p.entry.ID, base, -1, created)
+	return recordCopiedChild(ctx, clean, created)
 }
 func (f *davFS) RemoveAll(ctx context.Context, name string) error {
 	release, e := f.reserve(ctx, name)
@@ -299,21 +302,12 @@ func (f *davFS) RemoveAll(ctx context.Context, name string) error {
 	if s := davState(ctx); s != nil && (s.method == "COPY" || s.method == "MOVE") {
 		clean, _ := davPath(name)
 		if clean == s.destination {
-			backupName := "CloudProbe-backup-" + randomKey()[:12] + path.Ext(n.entry.Name)
-			b := davBackup{mount: n.mount, entry: n.entry, parent: n.parent, target: clean, backupName: backupName}
-			// Register before dispatch: an error may be a lost acknowledgement.
-			s.backups = append(s.backups, b)
-			defer f.invalidate(n.mount)
-			if e = n.mount.drive.Move(ctx, n.entry, "", backupName); e != nil {
-				checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-				target, backup, checkErr := b.snapshot(checkCtx)
-				cancel()
-				if checkErr != nil || target != nil || backup == nil || !sameCheckpointObject(*backup, b.entry) || ctx.Err() != nil {
-					return davCloudError(ctx, fmt.Errorf("目标备份结果未确认；原路径 %s，待核验备份 %s：%w", clean, backupName, errors.Join(e, checkErr)))
-				}
+			if s.overwrite != nil {
+				return davLocalError(ctx, http.StatusConflict, "覆盖期间目标已被其他对象占用")
 			}
-			return nil
+			return f.backUpOverwrite(ctx, s, n)
 		}
+		return davLocalError(ctx, http.StatusConflict, "复制期间子路径已被其他对象占用")
 	}
 	e = n.mount.drive.Remove(ctx, n.entry)
 	f.invalidate(n.mount)
@@ -344,6 +338,22 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 	if src.entry.Directory && strings.HasPrefix(newClean, oldClean+"/") {
 		return os.ErrPermission
 	}
+	var overwrite *davOverwrite
+	if state := davState(ctx); state != nil && state.overwrite != nil {
+		overwrite = state.overwrite
+		r := overwrite.record
+		if overwrite.mount != src.mount || oldClean != state.source || newClean != state.destination ||
+			r.Source.Parent != src.parent || r.Target.Parent != dst.entry.ID || !r.From.matches(&src.entry) {
+			return davLocalError(ctx, http.StatusConflict, "MOVE 源目标已变化，保留旧备份")
+		}
+		if err := overwrite.setPhase(overwriteMoving); err != nil {
+			return davSpoolError(ctx, overwrite.error(err))
+		}
+		snapshot, err := overwrite.snapshot(ctx)
+		if err != nil || snapshot.target != nil || !r.Original.matches(snapshot.backup) {
+			return errors.Join(davLocalError(ctx, http.StatusConflict, "MOVE 目标或备份在提交前已变化"), err, overwrite.setPhase(overwriteBackedUp))
+		}
+	}
 	m := src.mount
 	ctx = scopedDAV(ctx, m, oldName)
 	parent := dst.entry.ID
@@ -353,16 +363,22 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 	e = m.drive.Move(ctx, src.entry, parent, base)
 	f.invalidate(m)
 	if e != nil {
+		if overwrite != nil && channelMayRetry(e) {
+			if err := overwrite.setPhase(overwriteBackedUp); err != nil {
+				e = errors.Join(e, overwrite.error(err))
+			}
+		} else if overwrite != nil && ctx.Err() == nil {
+			check, cancel := context.WithTimeout(ctx, overwriteCheckTimeout)
+			err := overwrite.confirmMoved(check)
+			cancel()
+			if err == nil {
+				return nil
+			}
+		}
 		return davCloudError(ctx, e)
 	}
 	if e = f.verify(ctx, m, dst.entry.ID, base, -1, src.entry); e != nil {
 		return e
-	}
-	if s := davState(ctx); s != nil {
-		if s.created == nil {
-			s.created = map[string]string{}
-		}
-		s.created[newClean] = src.entry.ID
 	}
 	return nil
 }
@@ -402,7 +418,14 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 		if e != nil {
 			return nil, e
 		}
+		clean, _ := davPath(name)
+		if overwrite := overwriteCopyAt(ctx, clean); overwrite != nil && (overwrite.mount != p.mount || overwrite.record.Target.Parent != p.entry.ID) {
+			return nil, davLocalError(ctx, http.StatusConflict, "复制目标的父目录已变化")
+		}
 		n, e := f.lookup(ctx, name)
+		if state := davState(ctx); e == nil && state != nil && state.method == "COPY" {
+			return nil, davLocalError(ctx, http.StatusConflict, "复制目标出现其他对象，已停止覆盖")
+		}
 		if e == nil && n.entry.Directory {
 			return nil, os.ErrPermission
 		}
@@ -442,14 +465,31 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 			}
 		}
 		if e = os.MkdirAll(f.spool, 0700); e != nil {
-			return nil, e
+			return nil, davSpoolError(ctx, e)
+		}
+		expected := int64(-1)
+		if state := davState(ctx); state != nil {
+			switch state.method {
+			case "PUT":
+				expected = state.contentLength
+			case "COPY":
+				expected = state.copySize
+			}
+		}
+		if expected > f.maxUpload {
+			return nil, davLocalError(ctx, http.StatusRequestEntityTooLarge, "文件超过配置的上传上限")
+		}
+		spoolReservation, e := f.spoolBudget.reserve(expected)
+		if e != nil {
+			return nil, davSpoolError(ctx, e)
 		}
 		tmp, owner, e := newOwnedSpool(ctx, f.spool, name)
 		if e != nil {
-			return nil, e
+			spoolReservation.release()
+			return nil, davSpoolError(ctx, e)
 		}
-		clean, _ := davPath(name)
-		return &davFile{fs: f, ctx: scopedDAV(ctx, p.mount, clean), name: clean, node: davNode{mount: p.mount, parent: p.entry.ID, entry: davEntry{Item: Item{Name: base}, Modified: time.Now()}}, original: old, tmp: tmp, spoolOwner: owner, writing: true, spoolStarted: time.Now()}, nil
+		spoolReservation.bind(owner.data.Name)
+		return &davFile{fs: f, ctx: scopedDAV(ctx, p.mount, clean), name: clean, node: davNode{mount: p.mount, parent: p.entry.ID, entry: davEntry{Item: Item{Name: base}, Modified: time.Now()}}, original: old, tmp: tmp, spoolOwner: owner, spoolReservation: spoolReservation, writing: true, spoolStarted: time.Now()}, nil
 	}
 	n, e := f.lookup(ctx, name)
 	if e != nil {
@@ -459,6 +499,9 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 	ctx = scopedDAV(ctx, n.mount, clean)
 	df := &davFile{fs: f, ctx: ctx, name: clean, node: n}
 	if !n.entry.Directory {
+		if state := davState(ctx); state != nil && state.method == "COPY" {
+			state.copySize = n.entry.Size
+		}
 		df.remote = newTransferReader(ctx, n.mount, n.entry, f.transfers)
 	}
 	return df, nil
@@ -474,6 +517,7 @@ type davFile struct {
 	writing, closed, failed bool
 	readPos                 int
 	spoolOwner              *spoolOwner
+	spoolReservation        *spoolReservation
 	spoolStarted            time.Time
 	spoolBytes              int64
 	spoolWriteTime          time.Duration
@@ -536,12 +580,20 @@ func (d *davFile) Write(p []byte) (int, error) {
 		d.failed = true
 		return 0, errors.New("上传超过配置的单文件上限")
 	}
+	if e = d.spoolReservation.ensure(pos + int64(len(p))); e != nil {
+		d.failed = true
+		return 0, davSpoolError(d.ctx, e)
+	}
 	started := time.Now()
 	n, e := d.tmp.Write(p)
 	d.spoolWriteTime += time.Since(started)
 	d.spoolBytes += int64(n)
+	if n > 0 {
+		d.spoolReservation.wrote(pos + int64(n))
+	}
 	if e != nil {
 		d.failed = true
+		e = davSpoolError(d.ctx, e)
 	}
 	return n, e
 }
@@ -591,6 +643,11 @@ func (d *davFile) Readdir(count int) ([]os.FileInfo, error) {
 	}
 	out := []os.FileInfo{}
 	for _, it := range entries[d.readPos:end] {
+		if s := davState(d.ctx); s != nil && s.method == "COPY" {
+			if !validCopyChildName(it.Name) {
+				return nil, davCloudError(d.ctx, errors.New("源目录包含无效子项名称，已停止复制"))
+			}
+		}
 		out = append(out, davInfo{it})
 	}
 	d.readPos = end
@@ -635,10 +692,13 @@ func (d *davFile) Close() (err error) {
 	if d.failed || d.ctx.Err() != nil || (s != nil && (s.aborted || s.err != nil || (s.method == "PUT" && s.contentLength >= 0 && s.bodyBytes != s.contentLength))) {
 		return errors.New("上传未完整接收，未提交云端目标；暂存正文交由终结清理")
 	}
+	if s != nil && s.method == "COPY" && s.copySize >= 0 && fiSize(d.tmp) != s.copySize {
+		return davCloudError(d.ctx, errors.New("复制正文长度与源文件不符，未提交云端目标"))
+	}
 	flush := logPhase(d.ctx, "暂存落盘", "本机磁盘", "Sync 暂存文件")
 	if e := d.tmp.Sync(); e != nil {
 		flush(e)
-		return e
+		return davSpoolError(d.ctx, e)
 	}
 	flush(nil)
 	m := d.node.mount
@@ -662,6 +722,9 @@ func (d *davFile) Close() (err error) {
 	}
 	if d.committed == nil {
 		err = d.commitUpload(created, fiSize(d.tmp), d.original)
+	}
+	if err == nil && d.committed != nil {
+		err = recordCopiedChild(d.ctx, d.name, *d.committed)
 	}
 	committed = err == nil
 	return err
@@ -710,8 +773,22 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 			}
 		}
 	}
+	overwrite := overwriteCopyAt(d.ctx, d.name)
+	if overwrite != nil {
+		if err := overwrite.saveCopyResult(d.ctx, created, overwritePublishing); err != nil {
+			return err
+		}
+		// The journaling write may have taken time. Make sure the final
+		// name is still absent before publishing the staged file.
+		if err := d.checkUploadTarget(nil); err != nil {
+			return errors.Join(err, overwrite.setPhase(overwriteBackedUp))
+		}
+	}
 	if e = m.drive.Move(d.ctx, created, "", d.node.entry.Name); e != nil {
 		if committed, checkErr := d.reconcileCommit(created, size, old, backupName, e); !committed {
+			if overwrite != nil {
+				checkErr = errors.Join(checkErr, overwrite.resetRejectedCopy(e))
+			}
 			return davCloudError(d.ctx, checkErr)
 		}
 	}
@@ -720,6 +797,11 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 			return davCloudError(d.ctx, fmt.Errorf("写入确认失败；旧内容保留于 %s：%w", backupName, e))
 		}
 		return e
+	}
+	if overwrite != nil {
+		if err := overwrite.saveCopyResult(d.ctx, *d.committed, overwriteBackedUp); err != nil {
+			return err
+		}
 	}
 	if cp := checkpointFrom(d.ctx); cp != nil {
 		cp.mu.Lock()
@@ -737,70 +819,6 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 		}
 	}
 	f.invalidate(m)
-	if s := davState(d.ctx); s != nil {
-		if s.created == nil {
-			s.created = map[string]string{}
-		}
-		s.created[d.name] = created.ID
-	}
-	return nil
-}
-
-func (f *davFS) finishBackups(ctx context.Context, s *davRequestState, success bool) error {
-	if len(s.backups) == 0 {
-		return nil
-	}
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	defer cancel()
-	for i := len(s.backups) - 1; i >= 0; i-- {
-		b := s.backups[i]
-		m := b.mount
-		release, reserveErr := f.reserve(cleanup, b.target)
-		if reserveErr != nil {
-			return reserveErr
-		}
-		e := func() error {
-			target, backup, e := b.snapshot(cleanup)
-			if e != nil {
-				return fmt.Errorf("目标及备份无法核验；原路径 %s，待核验备份 %s：%w", b.target, b.backupName, e)
-			}
-			if backup == nil && !success && target != nil && sameCheckpointObject(*target, b.entry) {
-				return nil // Backup rename was not executed, or restoration already succeeded.
-			}
-			if backup == nil || !sameCheckpointObject(*backup, b.entry) {
-				return fmt.Errorf("备份身份或版本无法确认，未执行清理或恢复；原路径 %s，待核验备份 %s", b.target, b.backupName)
-			}
-			if success {
-				if target == nil || s.created[b.target] == "" || s.created[b.target] != target.ID {
-					return fmt.Errorf("提交目标身份无法确认；旧内容保留于 %s", b.backupName)
-				}
-				if e := b.nativeDrive().Remove(cleanup, *backup); e != nil {
-					return fmt.Errorf("目标已提交，但旧内容备份 %s 未清理：%w", b.backupName, e)
-				}
-				return nil
-			}
-			if target != nil {
-				if s.created[b.target] == "" || s.created[b.target] != target.ID {
-					return fmt.Errorf("操作失败，目标路径已被其他操作占用；旧内容保留于 %s", b.backupName)
-				}
-				partial := "CloudProbe-partial-" + randomKey()[:12] + path.Ext(target.Name)
-				if e = b.nativeDrive().Move(cleanup, *target, "", partial); e != nil {
-					return fmt.Errorf("保留未完成目标失败；原内容仍在 %s：%w", b.backupName, e)
-				}
-			}
-			moveErr := b.nativeDrive().Move(cleanup, *backup, "", b.entry.Name)
-			target, backup, e = b.snapshot(cleanup)
-			if e != nil || target == nil || !sameCheckpointObject(*target, b.entry) || backup != nil {
-				return fmt.Errorf("恢复原目标名称未确认；原路径 %s，待核验备份 %s：%w", b.target, b.backupName, errors.Join(moveErr, e, errors.New("恢复后的对象关系未确认")))
-			}
-			return nil
-		}()
-		f.invalidate(m)
-		release()
-		if e != nil {
-			return e
-		}
-	}
 	return nil
 }
 

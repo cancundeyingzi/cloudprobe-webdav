@@ -150,6 +150,7 @@ func cleanupRegisteredSpool(dir, name, keep string) error {
 }
 
 func (d *davFile) finishSpool() error {
+	defer d.spoolReservation.release()
 	closeErr := d.tmp.Close()
 	var cleanupErr error
 	if d.spoolOwner != nil {

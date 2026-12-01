@@ -542,7 +542,7 @@ func (d *quarkDAVDrive) verifyMutation(ctx context.Context, parent, id, name str
 }
 func (d *quarkDAVDrive) Move(ctx context.Context, it davEntry, parent, name string) error {
 	if err := safeFilename(name); err != nil {
-		return err
+		return &davNotExecuted{err}
 	}
 	if parent != "" && parent != it.Parent {
 		if name != it.Name {

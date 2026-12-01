@@ -29,7 +29,7 @@ func guiLifecycleFixture(t *testing.T, drive davDrive) (*guiApp, *httptest.Serve
 	account := guiAccount{Key: "a", Provider: "quark", Root: "0", credentials: map[string]any{"user_id": "fixture"}}
 	var shutdowns atomic.Int64
 	app := &guiApp{data: t.TempDir(), nonce: "fixture-nonce", accounts: map[string]guiAccount{"a": account}, downloads: map[string]guiDownload{}, shutdown: func() { shutdowns.Add(1) }}
-	app.dav = &davManager{app: app, server: &http.Server{}, mounts: []*davMount{{Alias: "fixture", Identity: davIdentity(account), drive: drive}}}
+	app.dav = &davManager{app: app, run: &davServerRun{}, mounts: []*davMount{{Alias: "fixture", Identity: davIdentity(account), drive: drive}}}
 	server := httptest.NewServer(app)
 	app.host = strings.TrimPrefix(server.URL, "http://")
 	t.Cleanup(server.Close)

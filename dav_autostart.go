@@ -61,6 +61,10 @@ func (d *davManager) AutoStart(ctx context.Context) {
 	if err != nil {
 		msg := d.app.redactDAV(err.Error())
 		d.mu.Lock()
+		if d.run != nil {
+			d.mu.Unlock()
+			return
+		}
 		d.lastError = msg
 		d.mu.Unlock()
 		d.app.event("WebDAV 自动启动失败：" + msg)
@@ -86,7 +90,7 @@ func (d *davManager) reconcileMounts(ctx context.Context, slots chan struct{}) {
 		return
 	}
 	d.mu.Lock()
-	if d.serviceContext != ctx || d.server == nil {
+	if d.run == nil || d.run.ctx != ctx {
 		d.mu.Unlock()
 		return
 	}
@@ -272,7 +276,7 @@ func (d *davManager) finishMountLoad(ctx context.Context, a guiAccount, sel davM
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.serviceContext != ctx || d.server == nil {
+	if d.run == nil || d.run.ctx != ctx {
 		return
 	}
 	state := davLoadState{State: "mounted"}
@@ -330,7 +334,7 @@ func (d *davManager) finishMountLoad(ctx context.Context, a guiAccount, sel davM
 func (d *davManager) retryMount(account string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.server == nil {
+	if d.run == nil {
 		return errors.New("WebDAV 已停止，请先启动服务")
 	}
 	if d.loads[account].State == "loading" {

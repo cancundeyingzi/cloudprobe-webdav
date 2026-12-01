@@ -21,6 +21,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -30,20 +32,37 @@ jobs:
       - run: go vet -mod=vendor ./...
       - if: runner.os == 'Linux'
         run: go test -mod=vendor -race -count=1 -timeout=10m ./...
+      - if: runner.os == 'Linux'
+        run: python -B -m unittest discover -s scripts -p test_publish_release.py -v
 
   windows:
     needs: test
     runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.package.outputs.artifact-id }}
+      source-sha: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        id: source
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/cache/restore@v5
+        id: package-cache
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          path: dist/*.zip
+          key: release-${{ github.run_id }}-${{ steps.source.outputs.commit }}-${{ runner.os }}
       - uses: actions/setup-go@v5
+        if: steps.package-cache.outputs.cache-hit != 'true'
         with:
           go-version-file: go.mod
           cache: false
       - uses: actions/setup-dotnet@v4
+        if: steps.package-cache.outputs.cache-hit != 'true'
         with:
           dotnet-version: '8.0.x'
       - name: Obtain authorized SDK
+        if: steps.package-cache.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           SDK_URL: ${{ secrets.CLOUDPROBE_SDK_URL }}
@@ -58,26 +77,47 @@ jobs:
           Expand-Archive -LiteralPath "$sdkRoot.zip" -DestinationPath $sdkRoot
           "CLOUDPROBE_SDK_PATH=$sdkRoot" >> $env:GITHUB_ENV
       - name: Build full package and verify engine startup
+        if: steps.package-cache.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: ./scripts/package-windows.ps1 -SdkPath $env:CLOUDPROBE_SDK_PATH -OutputRoot "$env:GITHUB_WORKSPACE/dist" -ExpectedTag $env:RELEASE_TAG
-      - uses: actions/upload-artifact@v4
+      - uses: actions/cache/save@v5
+        if: github.event_name == 'push' && github.ref_type == 'tag' && steps.package-cache.outputs.cache-hit != 'true'
         with:
-          name: windows-package
+          path: dist/*.zip
+          key: ${{ steps.package-cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        id: package
+        with:
+          name: windows-package-${{ github.run_attempt }}
           path: dist/*.zip
           if-no-files-found: error
 
   linux:
     needs: test
     runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.package.outputs.artifact-id }}
+      source-sha: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        id: source
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/cache/restore@v5
+        id: package-cache
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          path: dist/*.tar.gz
+          key: release-${{ github.run_id }}-${{ steps.source.outputs.commit }}-${{ runner.os }}
       - uses: actions/setup-go@v5
+        if: steps.package-cache.outputs.cache-hit != 'true'
         with:
           go-version-file: go.mod
           cache: false
       - name: Build Linux command line packages
+        if: steps.package-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -91,9 +131,15 @@ jobs:
             printf '%s\n' 'Linux command line package. The original Windows SDK engine is not included or supported on Linux.' > "dist/$name/README.txt"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/cache/save@v5
+        if: github.event_name == 'push' && github.ref_type == 'tag' && steps.package-cache.outputs.cache-hit != 'true'
         with:
-          name: linux-packages
+          path: dist/*.tar.gz
+          key: ${{ steps.package-cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        id: package
+        with:
+          name: linux-packages-${{ github.run_attempt }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -102,15 +148,23 @@ jobs:
     needs: [windows, linux]
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.windows.outputs.artifact-id }},${{ needs.linux.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
           path: dist
           merge-multiple: true
       - name: Publish verified packages
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" dist/* --generate-notes --verify-tag
+          WINDOWS_SOURCE_SHA: ${{ needs.windows.outputs.source-sha }}
+          LINUX_SOURCE_SHA: ${{ needs.linux.outputs.source-sha }}
+        run: python scripts/publish_release.py dist

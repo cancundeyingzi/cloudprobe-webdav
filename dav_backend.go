@@ -923,7 +923,7 @@ func (d *mobileDAVDrive) Move(ctx context.Context, it davEntry, parent, name str
 		if it.Directory {
 			method, body = "updateCatalogInfo", "<updateCatalogInfo><catalogID>"+xmlEscape(it.ID)+"</catalogID><catalogName>"+xmlEscape(name)+"</catalogName><manualRename>1</manualRename></updateCatalogInfo>"
 		} else if !strings.EqualFold(path.Ext(name), path.Ext(it.Name)) {
-			return errors.New("移动开放接口不支持修改文件后缀；请使用复制到新名称后删除原文件")
+			return &davNotExecuted{errors.New("移动开放接口不支持修改文件后缀；请使用复制到新名称后删除原文件")}
 		}
 		if _, e := d.command(ctx, method, body); e != nil {
 			return e

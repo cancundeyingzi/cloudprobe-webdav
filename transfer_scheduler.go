@@ -10,23 +10,25 @@ import (
 )
 
 type transferOptions struct {
-	TransferScheduling   string  `json:"transfer_scheduling"`
-	UploadPartMiB        int     `json:"upload_part_mib"`
-	DownloadConcurrency  int     `json:"download_concurrency"`
-	DownloadPartMiB      int     `json:"download_part_mib"`
-	DownloadPartMode     string  `json:"download_part_mode"`
-	DownloadMemoryMiB    int     `json:"download_memory_mib"`
-	ConcurrentUploads    int     `json:"concurrent_uploads"`
-	ConcurrentDownloads  int     `json:"concurrent_downloads"`
-	TotalConnections     int     `json:"total_connections"`
-	UploadStorageMode    string  `json:"upload_storage_mode"`
-	UploadMemoryMiB      int     `json:"upload_memory_mib"`
-	TotalUploadMemoryMiB int     `json:"total_upload_memory_mib"`
-	UploadPrefetchMiB    int     `json:"upload_prefetch_mib"`
-	UploadRecoveryMode   string  `json:"upload_recovery_mode"`
-	UploadLowSpeedMB     float64 `json:"upload_low_speed_mb"`
-	UploadLowSeconds     int     `json:"upload_low_seconds"`
-	UploadRecoveryTries  int     `json:"upload_recovery_tries"`
+	TransferScheduling    string  `json:"transfer_scheduling"`
+	UploadPartMiB         int     `json:"upload_part_mib"`
+	DownloadConcurrency   int     `json:"download_concurrency"`
+	DownloadPartMiB       int     `json:"download_part_mib"`
+	DownloadPartMode      string  `json:"download_part_mode"`
+	DownloadMemoryMiB     int     `json:"download_memory_mib"`
+	ConcurrentUploads     int     `json:"concurrent_uploads"`
+	ConcurrentDownloads   int     `json:"concurrent_downloads"`
+	TotalConnections      int     `json:"total_connections"`
+	UploadStorageMode     string  `json:"upload_storage_mode"`
+	UploadMemoryMiB       int     `json:"upload_memory_mib"`
+	TotalUploadMemoryMiB  int     `json:"total_upload_memory_mib"`
+	UploadSpoolMiB        int64   `json:"upload_spool_mib"`
+	UploadSpoolMinFreeMiB int64   `json:"upload_spool_min_free_mib"`
+	UploadPrefetchMiB     int     `json:"upload_prefetch_mib"`
+	UploadRecoveryMode    string  `json:"upload_recovery_mode"`
+	UploadLowSpeedMB      float64 `json:"upload_low_speed_mb"`
+	UploadLowSeconds      int     `json:"upload_low_seconds"`
+	UploadRecoveryTries   int     `json:"upload_recovery_tries"`
 }
 
 func (o transferOptions) defaults() transferOptions {
@@ -68,6 +70,9 @@ func (o transferOptions) defaults() transferOptions {
 	if o.TotalUploadMemoryMiB == 0 {
 		o.TotalUploadMemoryMiB = 128
 	}
+	if o.UploadSpoolMinFreeMiB == 0 {
+		o.UploadSpoolMinFreeMiB = 512
+	}
 	if o.UploadPrefetchMiB == 0 {
 		o.UploadPrefetchMiB = 10
 	}
@@ -86,6 +91,9 @@ func (o transferOptions) defaults() transferOptions {
 	return o
 }
 func (o transferOptions) validate() error {
+	if o.UploadSpoolMiB < 0 || o.UploadSpoolMiB > 4194304 || o.UploadSpoolMinFreeMiB < 1 || o.UploadSpoolMinFreeMiB > 1048576 {
+		return errors.New("磁盘暂存上限需为 0—4194304 MiB，最低剩余空间需为 1—1048576 MiB")
+	}
 	if o.DownloadMemoryMiB < 32 || o.DownloadMemoryMiB > 1024 {
 		return errors.New("下载预取全局内存预算需为 32—1024 MiB")
 	}

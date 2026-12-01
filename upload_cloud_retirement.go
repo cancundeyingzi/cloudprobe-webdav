@@ -218,12 +218,12 @@ func (g *guiApp) retireCheckpointCloud(ctx context.Context, c *uploadCheckpoint)
 	g.dav.controlMu.RLock()
 	defer g.dav.controlMu.RUnlock()
 	g.dav.mu.Lock()
-	server := g.dav.server
+	run := g.dav.run
 	g.dav.mu.Unlock()
-	if server == nil {
+	if run == nil {
 		return errors.New("请启动原账号的 WebDAV 挂载后核验待提交事务，记录已保留")
 	}
-	s, ok := server.Handler.(*davService)
+	s, ok := run.server.Handler.(*davService)
 	if !ok {
 		return errors.New("无法取得原挂载服务")
 	}

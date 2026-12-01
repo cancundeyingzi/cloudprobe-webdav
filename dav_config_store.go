@@ -61,7 +61,7 @@ func (d *davManager) recoverConfig(ctx context.Context, reset bool) (string, err
 	d.controlMu.Lock()
 	defer d.controlMu.Unlock()
 	d.mu.Lock()
-	running := d.server != nil
+	running := d.run != nil
 	failed := d.configError != ""
 	d.mu.Unlock()
 	if running {

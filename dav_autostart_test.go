@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,12 +121,126 @@ func TestDAVAutoRestorePreservesSelectionsAndPassword(t *testing.T) {
 	d.app.dav = restored
 	t.Cleanup(restored.Stop)
 	restored.AutoStart(context.Background())
-	if restored.Status()["running"] != true || restored.Status()["generated_password"] != password {
-		t.Fatal("startup/password did not restore")
+	status := restored.Status()
+	if status["running"] != true {
+		t.Fatalf("WebDAV did not restart: %v", status["last_error"])
+	}
+	if status["generated_password"] != password {
+		t.Fatal("generated password did not restore")
 	}
 	time.Sleep(1100 * time.Millisecond)
 	if len(restored.fs.mountSnapshot()) != 0 {
 		t.Fatal("excluded account auto-mounted")
+	}
+}
+
+func TestDAVStopReleasesOwnedListener(t *testing.T) {
+	d, in := asyncFixture(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", in.Port)
+	for range 10 {
+		if _, err := d.Start(t.Context(), in); err != nil {
+			t.Fatal(err)
+		}
+		run := d.run
+		d.Stop()
+		select {
+		case <-run.done:
+		default:
+			t.Fatal("Stop returned before Serve exited")
+		}
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("Stop did not release %s: %v", addr, err)
+		}
+		listener.Close()
+	}
+}
+
+type stoppingDAVDrive struct {
+	davDrive
+	once    sync.Once
+	waiting chan struct{}
+	exited  chan struct{}
+}
+
+func (d *stoppingDAVDrive) List(ctx context.Context, _ string) ([]davEntry, error) {
+	d.once.Do(func() { close(d.waiting) })
+	<-ctx.Done()
+	select {
+	case d.exited <- struct{}{}:
+	default:
+	}
+	return nil, ctx.Err()
+}
+
+func TestDAVStopCancelsActiveRequest(t *testing.T) {
+	d, in := asyncFixture(t)
+	addAsyncAccount(d, "slow")
+	in.Mounts = []davMountInput{{Account: "slow", Alias: "slow", Root: "0"}}
+	drive := &stoppingDAVDrive{waiting: make(chan struct{}), exited: make(chan struct{}, 1)}
+	d.mountLoader = func(_ context.Context, sel davMountInput, a guiAccount) (*davMount, error) {
+		return &davMount{Alias: sel.Alias, Root: sel.Root, Identity: davIdentity(a), Provider: a.Provider, drive: drive}, nil
+	}
+	if _, err := d.Start(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	awaitLoads(t, d, func(s map[string]davLoadState) bool { return s["slow"].State == "mounted" })
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "PROPFIND", fmt.Sprintf("http://127.0.0.1:%d/dav/slow/", in.Port), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Depth", "1")
+	req.SetBasicAuth(in.Username, in.Password)
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	select {
+	case <-drive.waiting:
+	case <-ctx.Done():
+		t.Fatal("request did not enter provider")
+	}
+	d.Stop()
+	select {
+	case <-drive.exited:
+	default:
+		t.Fatal("request did not observe cancellation")
+	}
+	select {
+	case <-clientDone:
+	case <-ctx.Done():
+		t.Fatal("request did not exit")
+	}
+}
+
+func TestDAVUnexpectedListenerExitAllowsRestart(t *testing.T) {
+	d, in := asyncFixture(t)
+	if _, err := d.Start(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	run := d.run
+	if err := run.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-run.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not exit")
+	}
+	status := d.Status()
+	if status["running"] != false || status["last_error"] == "" {
+		t.Fatalf("unexpected listener exit was not published: %v", status)
+	}
+	if _, err := d.Start(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	if status := d.Status(); status["running"] != true || status["last_error"] != "" {
+		t.Fatalf("stale shutdown state leaked to new run: %v", status)
 	}
 }
 func TestDAVAsyncRestoresMultipleReadonlyRoots(t *testing.T) {

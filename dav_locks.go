@@ -51,8 +51,20 @@ func davLocalError(ctx context.Context, code int, message string) error {
 
 type davReservation struct {
 	owner *davRequestState
-	paths []string
+	paths []davReservedPath
 }
+type davReservedPath struct {
+	mount overwriteMount
+	path  string
+}
+
+func (p davReservedPath) overlaps(other davReservedPath) bool {
+	if p.mount.Provider != other.mount.Provider || p.mount.Account != other.mount.Account {
+		return false
+	}
+	return p.mount.Root != other.mount.Root || pathsOverlap(p.path, other.path)
+}
+
 type davReservations struct {
 	mu     sync.Mutex
 	next   uint64
@@ -63,16 +75,27 @@ func pathsOverlap(a, b string) bool {
 	return a == b || a == "/" || b == "/" || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 func (r *davReservations) acquire(ctx context.Context, targets ...string) (func(), error) {
+	return r.acquireForMounts(ctx, nil, targets)
+}
+
+func (r *davReservations) acquireForMounts(ctx context.Context, mounts []*davMount, targets []string) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	paths := make([]string, 0, len(targets))
+	paths := make([]davReservedPath, 0, len(targets))
 	for _, target := range targets {
 		clean, err := davPath(target)
 		if err != nil {
 			return nil, err
 		}
-		paths = append(paths, clean)
+		p := davReservedPath{path: clean}
+		for _, m := range mounts {
+			if rel, ok := relativeDAVPath(m, clean); ok && m.Identity != "" {
+				p = davReservedPath{mount: mountForOverwrite(m), path: rel}
+				break
+			}
+		}
+		paths = append(paths, p)
 	}
 	owner := davState(ctx)
 	if owner == nil {
@@ -86,7 +109,7 @@ func (r *davReservations) acquire(ctx context.Context, targets ...string) (func(
 		}
 		for _, a := range paths {
 			for _, b := range held.paths {
-				if pathsOverlap(a, b) {
+				if a.overlaps(b) {
 					logDAV(ctx, runLogEntry{Operation: "路径写入冲突", Source: "本机", Result: "占用", Detail: "目标或其祖先/子目录正在写入；独立文件不受影响"})
 					return nil, davLocalError(ctx, http.StatusLocked, "目标或其祖先/子目录正在写入，请稍后重试")
 				}
@@ -103,9 +126,26 @@ func (r *davReservations) acquire(ctx context.Context, targets ...string) (func(
 	return func() { once.Do(func() { r.mu.Lock(); delete(r.active, id); r.mu.Unlock() }) }, nil
 }
 func (f *davFS) reserve(ctx context.Context, targets ...string) (func(), error) {
-	release, err := f.reservations.acquire(ctx, targets...)
+	return f.reserveOnMounts(ctx, f.mountSnapshot(), targets)
+}
+
+func (f *davFS) reserveOnMounts(ctx context.Context, mounts []*davMount, targets []string) (func(), error) {
+	release, err := f.pathReservations().acquireForMounts(ctx, mounts, targets)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, davLocalError(ctx, http.StatusRequestTimeout, "请求已取消或超时，未执行写入")
 	}
+	if err == nil {
+		if pendingErr := f.checkPendingOverwrites(ctx, mounts, targets); pendingErr != nil {
+			release()
+			return nil, pendingErr
+		}
+	}
 	return release, err
+}
+
+func (f *davFS) pathReservations() *davReservations {
+	if f.overwrites != nil {
+		return &f.overwrites.reservations
+	}
+	return &f.reservations
 }

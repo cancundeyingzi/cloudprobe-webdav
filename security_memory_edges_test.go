@@ -113,8 +113,10 @@ func TestQuarkMemoryPipelinesHashesAfterPartsAndNeverSpools(t *testing.T) {
 		t.Fatal("stream PUT validator is not final validator")
 	}
 	files, _ := os.ReadDir(fs.spool)
-	if len(files) != 0 {
-		t.Fatal("strict memory upload used disk spool")
+	for _, entry := range files {
+		if validSpoolName(entry.Name()) {
+			t.Fatalf("strict memory upload created a body spool: %s", entry.Name())
+		}
 	}
 	stats := fs.transfers.memory.status()
 	if stats["used_bytes"].(int64) != 0 || stats["peak_bytes"].(int64) > 5<<20 || stats["allocated_bytes"].(int64) > 5<<20 {

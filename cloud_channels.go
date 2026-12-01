@@ -225,5 +225,8 @@ func (d *cloudChannelDrive) Move(ctx context.Context, e davEntry, parent, name s
 			return err
 		}
 	}
-	return last
+	if last == nil {
+		last = errors.New("没有可用的移动或重命名通道")
+	}
+	return &davNotExecuted{last}
 }

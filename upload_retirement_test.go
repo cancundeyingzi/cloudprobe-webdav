@@ -255,7 +255,7 @@ func newPendingRetirement(t *testing.T) *pendingRetirement {
 	f.memory.Close()
 	f.releaseCheckpoint()
 	fs.invalidate(fs.mounts[0])
-	g.dav = &davManager{server: server.Config, mounts: fs.mounts}
+	g.dav = &davManager{run: &davServerRun{server: server.Config}, mounts: fs.mounts}
 	return &pendingRetirement{g, server, fs, cloud, drive, cp, old.entry, body}
 }
 
