@@ -844,17 +844,12 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 		}
 	}
 	if cp := checkpointFrom(d.ctx); cp != nil {
-		cp.mu.Lock()
-		cp.data.Uploaded = d.committed
-		cp.data.UploadedVersion = d.committed.ContentVersion
-		e = cp.saveLocked()
-		cp.mu.Unlock()
-		if e != nil {
+		if e = cp.saveUploaded(d.committed); e != nil {
 			return davCloudError(d.ctx, e)
 		}
 	}
 	if old != nil {
-		if e = m.drive.Remove(d.ctx, *old); e != nil {
+		if e = d.cleanUploadBackup(backupName, old); e != nil {
 			return davCloudError(d.ctx, fmt.Errorf("新内容已提交，但清理旧内容备份 %s 失败：%w", backupName, e))
 		}
 	}

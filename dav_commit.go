@@ -104,6 +104,31 @@ func (d *davFile) commitListing() ([]davEntry, error) {
 	defer cancel()
 	return d.node.mount.drive.List(directoryLogContext(ctx), d.node.parent)
 }
+
+// After a restart, use the saved IDs only as evidence. Delete the freshly
+// observed backup, with its current name and parent proof, on the native drive.
+func (d *davFile) cleanUploadBackup(name string, original *davEntry) error {
+	if original == nil || d.committed == nil || sameCloudObject(*original, *d.committed) || name == d.node.entry.Name || safeFilename(name) != nil {
+		return errors.New("旧备份与已提交目标的身份无法区分，保留现场")
+	}
+	drive := d.node.mount.drive
+	entries, err := listWithNativeIdentity(directoryLogContext(d.ctx), drive, d.node.parent)
+	if err != nil {
+		return err
+	}
+	target, err := uniqueNamedEntry(entries, d.node.entry.Name)
+	if err != nil || target == nil || !sameCheckpointObject(*target, *d.committed) {
+		return errors.Join(errors.New("清理旧备份前目标已变化或无法核验"), err)
+	}
+	backup, err := uniqueNamedEntry(entries, name)
+	if err != nil || backup == nil {
+		return err // An absent backup may have already been cleaned.
+	}
+	if !sameCheckpointObject(*original, *backup) {
+		return errors.New("旧备份的身份或版本发生变化，保留备份")
+	}
+	return removeWithNativeIdentity(d.ctx, drive, *backup)
+}
 func (d *davFile) confirmBackupRename(old davEntry, name string) error {
 	entries, err := d.commitListing()
 	if err != nil {

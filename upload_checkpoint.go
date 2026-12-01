@@ -30,6 +30,7 @@ type uploadCheckpointData struct {
 	Backup          string           `json:"backup,omitempty"`
 	Target          string           `json:"target"`
 	Provider        string           `json:"provider"`
+	Channel         cloudChannelID   `json:"channel,omitempty"`
 	Paused          bool             `json:"paused"`
 	OriginalVersion string           `json:"original_version,omitempty"`
 	UploadedVersion string           `json:"uploaded_version,omitempty"`
@@ -42,6 +43,7 @@ type uploadCheckpointData struct {
 	TargetName      string           `json:"target_name,omitempty"`
 }
 type uploadCheckpoint struct {
+	namespace    checkpointNamespace
 	mu           sync.Mutex
 	file         string
 	data         uploadCheckpointData
@@ -141,8 +143,9 @@ func resumableDrive(d davDrive) bool {
 	case *backupDAVDrive:
 		return resumableDrive(v.primary)
 	case *cloudChannelDrive:
-		if root := v.mountRoot; root != nil && root.nativeIDs {
-			return resumableDrive(v.channels[root.source].drive)
+		if root := v.mountRoot; root != nil && v.rootError == nil && v.channels[root.source].key == mobileBoundChannel {
+			_, ok := v.channels[root.source].drive.(*mobileDAVDrive)
+			return ok
 		}
 	}
 	return false
@@ -165,10 +168,11 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 	if m.Identity == "" || !resumableDrive(m.drive) {
 		return nil, func() {}, nil
 	}
-	// Account, cloud parent, target and original version isolate independent jobs.
-	keyBytes, _ := json.Marshal([]string{m.Provider, m.Identity, d.node.parent, d.node.entry.Name, signature})
-	keyHash := sha256.Sum256(keyBytes)
-	key := hex.EncodeToString(keyHash[:])
+	ns, err := checkpointNamespaceFor(m, d.node.parent)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := uploadCheckpointKeyFor(m, ns.nativeParent, d.node.entry.Name, signature)
 	dir := filepath.Join(d.fs.spool, "resume")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, nil, err
@@ -177,7 +181,7 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 	if err != nil {
 		return nil, nil, fmt.Errorf("续传任务正在使用或无法加锁：%w", err)
 	}
-	c := &uploadCheckpoint{file: filepath.Join(dir, key+".bin")}
+	c := &uploadCheckpoint{file: filepath.Join(dir, key+".bin"), namespace: ns}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { c.releaseLease(lease) }) }
 	f, err := os.Open(c.file)
@@ -197,12 +201,18 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 			release()
 			return nil, nil, errors.New("续传记录校验失败，已保留原文件")
 		}
-		if c.data.Account != "" && (c.data.Account != m.Identity || c.data.Parent != d.node.parent || c.data.TargetName != d.node.entry.Name) {
+		if !ns.acceptsChannel(c.data.Channel) || c.data.Provider != "" && c.data.Provider != m.Provider ||
+			c.data.Account != "" && (c.data.Account != m.Identity || c.data.Parent != ns.nativeParent || c.data.TargetName != d.node.entry.Name) {
 			release()
 			return nil, nil, errors.New("续传任务资源身份不一致，保留记录")
 		}
+		if ns.channel == mobileBoundChannel && c.data.Uploaded == nil && len(c.data.Parts) != 0 && len(c.data.Session) == 0 {
+			release()
+			return nil, nil, errors.New("移动续传记录已有分片但缺少原云端会话，保留记录")
+		}
 		c.data.Account = m.Identity
-		c.data.Parent = d.node.parent
+		c.data.Parent = ns.nativeParent
+		c.data.Channel = ns.channel
 		c.data.TargetName = d.node.entry.Name
 		c.data.Target = d.name
 		c.restoreEntryMetadata()
@@ -284,7 +294,12 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 		return nil, nil, err
 	}
 	c.provisional = true
-	c.data = uploadCheckpointData{Version: 1, Key: key, Size: size, Mode: mode, Hashes: map[int64]string{}, Stage: "CloudProbe-upload-" + randomKey()[:24] + filepath.Ext(d.node.entry.Name), Parts: map[int64]string{}, Original: d.original, Target: d.name, Provider: m.Provider, Account: m.Identity, Parent: d.node.parent, TargetName: d.node.entry.Name}
+	original, err := ns.nativeEntry(d.original)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	c.data = uploadCheckpointData{Version: 1, Key: key, Size: size, Mode: mode, Hashes: map[int64]string{}, Stage: "CloudProbe-upload-" + randomKey()[:24] + filepath.Ext(d.node.entry.Name), Parts: map[int64]string{}, Original: original, Target: d.name, Provider: m.Provider, Channel: ns.channel, Account: m.Identity, Parent: ns.nativeParent, TargetName: d.node.entry.Name}
 	if mode == "disk" {
 		c.data.Spool = filepath.Base(d.tmp.Name())
 	}
@@ -323,25 +338,23 @@ func (d *davFile) uploadWithCheckpoint(c *uploadCheckpoint) (davEntry, error) {
 	defer func() { activity.retire(); d.ctx = baseContext; cancel() }()
 	// An already verified staged object needs no body retransmission. Recheck its
 	// identity before feeding it to the existing guarded commit path.
+	original := c.namespace.davEntry(c.data.Original)
 	if c.data.Uploaded != nil {
-		entries, err := m.drive.List(directoryLogContext(d.ctx), d.node.parent)
+		uploaded := c.namespace.davEntry(c.data.Uploaded)
+		entries, err := listWithNativeIdentity(directoryLogContext(d.ctx), m.drive, d.node.parent)
 		if err != nil {
 			return davEntry{}, err
 		}
 		var staged, backup *davEntry
 		for _, it := range entries {
-			if it.Size == c.data.Size && sameCheckpointObject(it, *c.data.Uploaded) {
+			if it.Size == c.data.Size && sameCheckpointObject(it, *uploaded) {
 				if it.Name == d.node.entry.Name {
-					if err := d.confirmCommittedObject(*c.data.Uploaded, c.data.Size); err != nil {
+					if err := d.confirmCommittedObject(*uploaded, c.data.Size); err != nil {
 						return davEntry{}, err
 					}
-					if c.data.Original != nil && c.data.Backup != "" {
-						for _, old := range entries {
-							if old.Name == c.data.Backup && sameCheckpointObject(old, *c.data.Original) {
-								if err := m.drive.Remove(d.ctx, old); err != nil {
-									return davEntry{}, err
-								}
-							}
+					if c.data.Backup != "" {
+						if err := d.cleanUploadBackup(c.data.Backup, original); err != nil {
+							return davEntry{}, err
 						}
 					}
 					return it, nil
@@ -351,7 +364,7 @@ func (d *davFile) uploadWithCheckpoint(c *uploadCheckpoint) (davEntry, error) {
 					staged = &copy
 				}
 			}
-			if c.data.Original != nil && it.Name == c.data.Backup && sameCheckpointObject(it, *c.data.Original) {
+			if original != nil && it.Name == c.data.Backup && sameCheckpointObject(it, *original) {
 				copy := it
 				backup = &copy
 			}
@@ -364,17 +377,16 @@ func (d *davFile) uploadWithCheckpoint(c *uploadCheckpoint) (davEntry, error) {
 				if err := m.drive.Move(d.ctx, *backup, "", d.node.entry.Name); err != nil {
 					return davEntry{}, err
 				}
-				d.original = c.data.Original
 			}
-			if err := d.checkUploadTarget(c.data.Original); err != nil {
+			if err := d.checkUploadTarget(original); err != nil {
 				return davEntry{}, err
 			}
-			d.original = c.data.Original
+			d.original = original
 			return *staged, nil
 		}
 		return davEntry{}, errors.New("已上传临时对象已移动或消失，保留续传记录等待核验；未重放上传")
 	}
-	if err := d.checkUploadTarget(c.data.Original); err != nil {
+	if err := d.checkUploadTarget(original); err != nil {
 		return davEntry{}, err
 	}
 	entry, err := m.drive.Upload(d.ctx, d.node.parent, c.data.Stage, d.tmp)
@@ -410,12 +422,18 @@ func (d *davFile) uploadWithCheckpoint(c *uploadCheckpoint) (davEntry, error) {
 	if err != nil {
 		return davEntry{}, err
 	}
+	return entry, c.saveUploaded(&entry)
+}
+
+func (c *uploadCheckpoint) saveUploaded(entry *davEntry) error {
+	stored, err := c.namespace.nativeEntry(entry)
+	if err != nil {
+		return err
+	}
 	c.mu.Lock()
-	c.data.Uploaded = &entry
-	c.data.UploadedVersion = entry.ContentVersion
-	err = c.saveLocked()
-	c.mu.Unlock()
-	return entry, err
+	defer c.mu.Unlock()
+	c.data.Uploaded, c.data.UploadedVersion = stored, entry.ContentVersion
+	return c.saveLocked()
 }
 
 // Entry parent and version are stored once in the checkpoint envelope rather

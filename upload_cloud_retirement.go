@@ -97,20 +97,28 @@ func (c *uploadCheckpoint) retireCloud(ctx context.Context, m *davMount, parent,
 		c.cloudSettled = true
 		return nil
 	}
-	if m == nil || !m.Writable || m.Identity == "" || c.data.Account != m.Identity || c.data.Provider != m.Provider || c.data.Parent != parent || c.data.TargetName != targetName {
+	if m == nil || !m.Writable || m.Identity == "" || c.data.Provider != m.Provider {
 		return errors.New("无法绑定原云盘账号和目标目录，保留旧事务记录")
 	}
-	// Absence is destructive evidence here: a read-only fallback must never
-	// substitute its path identities or visibility for the native namespace.
-	driver := m.drive
-	for {
-		backup, ok := driver.(*backupDAVDrive)
-		if !ok {
-			break
-		}
-		driver = backup.primary
+	ns, err := checkpointNamespaceFor(m, parent)
+	if err != nil {
+		return err
 	}
-	listing := func() ([]davEntry, error) { return driver.List(directoryLogContext(ctx), parent) }
+	if c.data.Account == "" && c.data.Mode == "memory" {
+		if uploadCheckpointKeyFor(m, ns.nativeParent, targetName, fmt.Sprintf("memory:%d", c.data.Size)) == c.data.Key {
+			c.data.Account = m.Identity
+			c.data.Parent = ns.nativeParent
+			c.data.TargetName = targetName
+		}
+	}
+	if c.data.Account != m.Identity || c.data.Parent != ns.nativeParent || c.data.TargetName != targetName || !ns.acceptsChannel(c.data.Channel) {
+		return errors.New("续传记录的账号、通道或目标目录与当前挂载不符，保留旧事务记录")
+	}
+	// Only compare projected IDs. Mutations use fresh entries with the current
+	// mount's parent evidence, and never consult a read-only fallback.
+	original, uploaded := ns.davEntry(c.data.Original), ns.davEntry(c.data.Uploaded)
+	driver := nativeDAVDrive(m.drive)
+	listing := func() ([]davEntry, error) { return listWithNativeIdentity(directoryLogContext(ctx), driver, parent) }
 	entries, err := listing()
 	if err != nil {
 		return err
@@ -125,15 +133,15 @@ func (c *uploadCheckpoint) retireCloud(ctx context.Context, m *davMount, parent,
 		if err != nil {
 			return err
 		}
-		if c.data.Original == nil {
+		if original == nil {
 			return errors.New("备份记录缺少原对象身份，保留事务")
 		}
 	}
-	if backup != nil && !sameCheckpointObject(*backup, *c.data.Original) {
+	if backup != nil && !sameCheckpointObject(*backup, *original) {
 		return errors.New("旧备份身份或内容版本已变化，保留事务")
 	}
-	finalIsUploaded := target != nil && c.data.Uploaded != nil && sameCheckpointObject(*target, *c.data.Uploaded)
-	if target == nil && c.data.Original != nil {
+	finalIsUploaded := target != nil && uploaded != nil && sameCheckpointObject(*target, *uploaded)
+	if target == nil && original != nil {
 		if backup == nil {
 			return errors.New("原目标和备份均未确认，不能丢弃恢复关系")
 		}
@@ -150,12 +158,12 @@ func (c *uploadCheckpoint) retireCloud(ctx context.Context, m *davMount, parent,
 		if e != nil {
 			return e
 		}
-		if target == nil || !sameCheckpointObject(*target, *c.data.Original) || remaining != nil {
+		if target == nil || !sameCheckpointObject(*target, *original) || remaining != nil {
 			return errors.Join(moveErr, errors.New("原目标恢复未核验，保留事务"))
 		}
 		backup = nil
 	} else if target != nil && !finalIsUploaded {
-		if c.data.Original == nil || !sameCheckpointObject(*target, *c.data.Original) {
+		if original == nil || !sameCheckpointObject(*target, *original) {
 			return errors.New("目标已被其他操作修改，不能自动终结旧事务")
 		}
 		if backup != nil {
@@ -163,7 +171,7 @@ func (c *uploadCheckpoint) retireCloud(ctx context.Context, m *davMount, parent,
 		}
 	}
 	removeVerified := func(entry davEntry) error {
-		removeErr := driver.Remove(ctx, entry)
+		removeErr := removeWithNativeIdentity(ctx, driver, entry)
 		current, e := listing()
 		if e != nil {
 			return errors.Join(removeErr, e)
@@ -190,10 +198,10 @@ func (c *uploadCheckpoint) retireCloud(ctx context.Context, m *davMount, parent,
 	}
 	state := "旧云端事务已核验收敛"
 	if stage != nil && stage.Name != targetName {
-		if c.data.Uploaded == nil {
+		if uploaded == nil {
 			state = "未确认云端临时对象已保留"
 		} else {
-			if !sameCheckpointObject(*stage, *c.data.Uploaded) {
+			if !sameCheckpointObject(*stage, *uploaded) {
 				return errors.New("临时对象身份或版本已变化，保留事务")
 			}
 			if err = removeVerified(*stage); err != nil {
@@ -250,15 +258,6 @@ func (g *guiApp) retireCheckpointCloud(ctx context.Context, c *uploadCheckpoint)
 	}
 	ctx = scopedDAV(ctx, parent.mount, c.data.Target)
 	defer s.fs.invalidate(parent.mount)
-	if c.data.Account == "" && c.data.Mode == "memory" {
-		key, _ := json.Marshal([]string{parent.mount.Provider, parent.mount.Identity, parent.entry.ID, name, fmt.Sprintf("memory:%d", c.data.Size)})
-		digest := sha256.Sum256(key)
-		if hex.EncodeToString(digest[:]) == c.data.Key {
-			c.data.Account = parent.mount.Identity
-			c.data.Parent = parent.entry.ID
-			c.data.TargetName = name
-		}
-	}
 	return c.retireCloud(ctx, parent.mount, parent.entry.ID, name)
 }
 

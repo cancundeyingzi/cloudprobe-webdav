@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 )
@@ -36,24 +37,81 @@ func prepareMobileSubmount(ctx context.Context, m *davMount, prior *mobileMountR
 }
 
 func previousMobileRoot(mounts []davSavedMount, next davSavedMount) (*mobileMountRootProof, error) {
-	var proof *mobileMountRootProof
+	native, channel, err := mobileSubrootID(next.Root)
+	if err != nil {
+		return nil, nil
+	}
+	var chosen *davSavedMount
 	ambiguous := false
-	for _, m := range mounts {
-		if m.Identity != next.Identity || m.Root != next.Root || m.MobileRoot == nil {
+	for i := range mounts {
+		m := &mounts[i]
+		p := m.MobileRoot
+		if m.Identity != next.Identity || p == nil || p.NativeID != native || channel != "" && p.Channel != channel {
 			continue
 		}
 		if m.Alias == next.Alias {
-			return m.MobileRoot, nil
+			chosen, ambiguous = m, false
+			break
 		}
-		if proof != nil && !reflect.DeepEqual(proof, m.MobileRoot) {
+		if chosen != nil && (chosen.MobileRoot.Channel != p.Channel || !slices.Equal(chosen.MobileRoot.Path, p.Path)) {
 			ambiguous = true
 		}
-		proof = m.MobileRoot
+		if chosen == nil || m.Root == next.Root {
+			chosen = m
+		}
 	}
 	if ambiguous {
-		return nil, errors.New("同一子目录 ID 有不同的历史通道记录，请指定带通道前缀的目录 ID")
+		return nil, errors.New("同一子目录 ID 有不同的历史通道或路径，请指定原挂载名称和通道")
 	}
-	return proof, nil
+	if chosen == nil {
+		return nil, nil
+	}
+	p := *chosen.MobileRoot
+	if channel != "" {
+		p.NativeIDs = false // An explicit root uses channel-qualified child IDs.
+	}
+	return &p, nil
+}
+
+// A COPY/MOVE journal still needs the exact root and DAV object IDs it saved.
+// Protect that spelling until recovery finishes, without blocking PUT retries.
+func checkMobileOverwriteRootChanges(previous, next []davSavedMount, records []overwriteRecord) error {
+	for _, r := range records {
+		if r.Mount.Provider != "mobile" {
+			continue
+		}
+		original := func(m davSavedMount) bool { return m.Identity == r.Mount.Account && m.Root == r.Mount.Root }
+		i := slices.IndexFunc(previous, original)
+		if i < 0 || slices.ContainsFunc(next, original) {
+			continue
+		}
+		native, channel, err := mobileSubrootID(r.Mount.Root)
+		if err != nil {
+			continue
+		}
+		if p := previous[i].MobileRoot; p != nil {
+			channel = p.Channel
+		}
+		if r.Channel != "" {
+			if channel != "" && r.Channel != channel {
+				continue
+			}
+			channel = r.Channel
+		}
+		for _, m := range next {
+			if m.Identity != r.Mount.Account {
+				continue
+			}
+			id, key, err := mobileSubrootID(m.Root)
+			if m.MobileRoot != nil {
+				key = m.MobileRoot.Channel
+			}
+			if err == nil && native == id && (key == "" || key == channel) {
+				return fmt.Errorf("挂载 %s 有待恢复的 %s 操作 %s，请使用原根目录 ID %s 启动并等待恢复完成后再切换写法", m.Alias, r.Method, r.ID, r.Mount.Root)
+			}
+		}
+	}
+	return nil
 }
 
 func (d *davManager) saveVerifiedMobileRoot(ctx context.Context, sel davMountInput, identity string, proof *mobileMountRootProof) error {

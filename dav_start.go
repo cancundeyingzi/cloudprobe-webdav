@@ -174,8 +174,19 @@ func (d *davManager) serveDAV(run *davServerRun) {
 	close(run.done)
 }
 
-func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) error {
+func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig, previous []davSavedMount) error {
 	g := d.app
+	if d.overwrites == nil {
+		d.overwrites = openOverwriteJournal(filepath.Join(g.data, "webdav-overwrites"))
+		if d.overwrites.loadErr != nil {
+			g.event("WebDAV 覆盖恢复记录读取失败，已暂停写入：" + g.redactDAV(d.overwrites.loadErr.Error()))
+		}
+	}
+	if !in.restore {
+		if err := checkMobileOverwriteRootChanges(previous, cfg.Mounts, d.overwrites.pending()); err != nil {
+			return err
+		}
+	}
 	transfers := newTransferRuntime(cfg.transferOptions)
 	var mounts []*davMount
 	loads := map[string]davLoadState{}
@@ -186,12 +197,6 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig) erro
 	spool := filepath.Join(g.data, "webdav-spool")
 	if d.spoolBudget == nil {
 		d.spoolBudget = &spoolBudget{dir: spool, available: diskAvailable}
-	}
-	if d.overwrites == nil {
-		d.overwrites = openOverwriteJournal(filepath.Join(g.data, "webdav-overwrites"))
-		if d.overwrites.loadErr != nil {
-			g.event("WebDAV 覆盖恢复记录读取失败，已暂停写入：" + g.redactDAV(d.overwrites.loadErr.Error()))
-		}
 	}
 	fs := &davFS{mounts: mounts, spool: spool, spoolBudget: d.spoolBudget, overwrites: d.overwrites, maxUpload: in.MaxUploadMiB << 20, transfers: transfers}
 	handler := &webdav.Handler{Prefix: "/dav", FileSystem: fs, LockSystem: webdav.NewMemLS(), Logger: func(r *http.Request, err error) {

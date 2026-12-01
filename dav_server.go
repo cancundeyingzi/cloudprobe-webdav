@@ -220,7 +220,7 @@ func (d *davManager) Start(ctx context.Context, in davStartInput) (map[string]an
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := d.startDAVListener(in, *cfg); err != nil {
+	if err := d.startDAVListener(in, *cfg, previous.Mounts); err != nil {
 		return nil, err
 	}
 	out := d.Status()
