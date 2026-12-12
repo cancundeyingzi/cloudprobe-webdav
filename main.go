@@ -14,7 +14,7 @@ import (
 	"syscall"
 )
 
-const version = "1.12.11"
+const version = "1.12.12"
 
 type namesFlag []string
 

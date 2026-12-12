@@ -2,6 +2,10 @@
 
 CloudProbe 使用 Go 编写，将联通云盘、移动云盘和夸克网盘挂载到统一的 WebDAV 服务。联通和移动支持官网登录或网易爆米花绑定授权。联通原生通道和夸克桌面、网页通道支持有内存预算的流水上传。运行配置和账号资料留在本机。
 
+## Windows x64 快速启动
+
+从 [GitHub Release](https://github.com/cancundeyingzi/cloudprobe-webdav/releases/latest) 下载文件名含 `Portable-Windows-x64` 的完整便携包。完整解压到可写目录，双击 **启动 CloudProbe.cmd**，即可使用包内的 .NET 8 运行时。换机使用原始 ZIP 并重新登录。同机同用户升级前请退出旧版，备份并保留原有 `data` 目录。
+
 ## 功能
 
 - 网易爆米花扫码与独立夸克 App、手机号、微信、开放平台登录。
@@ -70,10 +74,10 @@ GUI 登录桥接还需要 Windows x64 与 .NET 8。出于本地部署和账号�
 Windows PowerShell 7 下运行：
 
 ```powershell
-.\scripts\package-windows.ps1 -SdkPath C:\path\to\authorized-sdk -OutputRoot C:\path\to\dist -ExpectedTag v1.12.11
+.\scripts\package-windows.ps1 -SdkPath C:\path\to\authorized-sdk -OutputRoot C:\path\to\dist -ExpectedTag v1.12.12
 ```
 
-脚本从源码编译 EXE 与 Bridge，按明确组件清单装配 SDK，使用默认 `data/` 验证真实引擎启动后清理测试资料并打包。输出 ZIP 不包含账号资料；Windows 仍需 .NET 8 x64 运行时。
+脚本从源码编译 EXE 与 Bridge，按明确组件清单装配 SDK，使用默认 `data/` 验证真实引擎启动后清理测试资料并打包。脚本生成的标准 Windows 包需要系统安装 .NET 8 x64 运行时。完整便携包另附独立运行时和启动脚本。两个 ZIP 均不含账号资料。
 
 `.github/workflows/release.yml` 在推送 `v*` 标签时运行跨平台测试、构建并发布；标签必须与 `main.go` 版本一致。手动触发只验证及上传 Actions 构建产物，不创建公开 Release。Windows 完整包构建需要仓库 Secret `CLOUDPROBE_SDK_URL`：一个授权的 HTTPS SDK ZIP 地址，ZIP 根目录直接包含打包脚本列出的 SDK DLL 及许可文件。缺少地址或组件、引擎启动失败时整个发布会停止，不会退化成 EXE 单文件包。Linux 产物明确为命令行包，不含 Windows SDK 引擎。
 
