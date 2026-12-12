@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path"
 	"strings"
 	"testing"
@@ -54,6 +55,22 @@ func TestReviewCommittedFileDoesNotDeleteCloudObjects(t *testing.T) {
 type dispatchFaultDrive struct {
 	*fakeDAVDrive
 	mode string
+}
+
+// A client-side EOF after ErrAbortHandler is not a synchronization point
+// with the HTTP handler. Join it before replacing the drive or journal.
+func restartDispatchFixture(t *testing.T, old *httptest.Server, base *fakeDAVDrive) *httptest.Server {
+	t.Helper()
+	old.Close()
+	service := old.Config.Handler.(*davService)
+	fs := service.fs
+	m := fs.mounts[0]
+	m.drive = base
+	fs.invalidate(m)
+	fs.overwrites = openOverwriteJournal(fs.overwrites.dir)
+	next := httptest.NewServer(service)
+	t.Cleanup(next.Close)
+	return next
 }
 
 func (d *dispatchFaultDrive) Move(ctx context.Context, it davEntry, parent, name string) error {
@@ -128,8 +145,7 @@ func TestRecoveryBeforeFinalDispatch(t *testing.T) {
 					}
 					wantDAV(t, srv.URL, "PUT", root+"source"+suffix, "new", 201, nil)
 					wantDAV(t, srv.URL, "PUT", root+"target"+suffix, "old", 201, nil)
-					fault := &dispatchFaultDrive{fakeDAVDrive: base, mode: mode}
-					m.drive = fault
+					m.drive = &dispatchFaultDrive{fakeDAVDrive: base, mode: mode}
 					req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+"/dav"+root+"source", nil)
 					if err != nil {
 						t.Fatal(err)
@@ -147,8 +163,7 @@ func TestRecoveryBeforeFinalDispatch(t *testing.T) {
 					} else if mode != "interrupt" {
 						t.Fatal(err)
 					}
-					fault.mode = ""
-					fs.overwrites = openOverwriteJournal(fs.overwrites.dir)
+					srv = restartDispatchFixture(t, srv, base)
 					records := fs.overwrites.pending()
 					if mode == "reject" {
 						if len(records) != 0 {
@@ -250,9 +265,8 @@ func TestWopanMoveIntermediateProtection(t *testing.T) {
 				if mode == "occupied" {
 					wantDAV(t, srv.URL, "PUT", root+"target", "foreign", 201, nil)
 				}
-				driver := &dispatchFaultDrive{fakeDAVDrive: base, mode: mode}
 				m := fs.mounts[0]
-				m.drive = driver
+				m.drive = &dispatchFaultDrive{fakeDAVDrive: base, mode: mode}
 				r, err := http.NewRequestWithContext(t.Context(), "MOVE", srv.URL+"/dav"+root+"source", nil)
 				if err != nil {
 					t.Fatal(err)
@@ -287,9 +301,7 @@ func TestWopanMoveIntermediateProtection(t *testing.T) {
 					t.Fatal("false success", res.StatusCode)
 				}
 				if mode == "intermediate crash" || mode == "intermediate unknown" {
-					// A new process does not inherit cached pre-move listings.
-					fs.invalidate(m)
-					fs.overwrites = openOverwriteJournal(fs.overwrites.dir)
+					srv = restartDispatchFixture(t, srv, base)
 					records := fs.overwrites.pending()
 					if len(records) != 1 || records[0].Intermediate.ID == "" {
 						t.Fatal(records)
