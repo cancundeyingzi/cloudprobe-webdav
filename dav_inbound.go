@@ -1,15 +1,115 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
-const davBodyIdleTimeout = 90 * time.Second
+const (
+	davBodyIdleTimeout      = 90 * time.Second
+	davExpectedLengthHeader = "X-Expected-Entity-Length"
+	davLengthRequired       = "纯内存上传需要客户端提供文件总长度（Content-Length 或 " + davExpectedLengthHeader + "）"
+)
+
+// CD2 sends the file size separately from HTTP framing. Never change the
+// transport's ContentLength: chunked requests must still reach their real EOF.
+func davUploadSize(r *http.Request) (int64, error) {
+	values := r.Header.Values(davExpectedLengthHeader)
+	if len(values) == 0 {
+		return r.ContentLength, nil
+	}
+	if len(values) != 1 {
+		return -1, errors.New(davExpectedLengthHeader + " 不能重复")
+	}
+	n, err := strconv.ParseUint(values[0], 10, 63)
+	if err != nil {
+		return -1, errors.New(davExpectedLengthHeader + " 必须为非负十进制字节数")
+	}
+	if r.ContentLength >= 0 && r.ContentLength != int64(n) {
+		return -1, errors.New(davExpectedLengthHeader + " 与 Content-Length 不一致")
+	}
+	return int64(n), nil
+}
+
+func davUploadDetail(r *http.Request, size int64) string {
+	source := "Content-Length"
+	if size < 0 {
+		source = "未知"
+	} else if r.ContentLength < 0 {
+		source = davExpectedLengthHeader
+	}
+	detail := "文件总长度来源 " + source
+	if len(r.TransferEncoding) != 0 {
+		detail += "，传输编码 " + strings.Join(r.TransferEncoding, ", ")
+	}
+	return detail
+}
+
+type davBody struct {
+	io.ReadCloser
+	state         *davRequestState
+	ctx           context.Context
+	detail        string
+	started, last time.Time
+}
+
+func (b *davBody) Read(p []byte) (int, error) {
+	if b.started.IsZero() {
+		b.started, b.last = time.Now(), time.Now()
+		logDAV(b.ctx, runLogEntry{Operation: "接收客户端正文", Source: "第三方客户端", Result: "开始", Bytes: max(int64(0), b.state.expectedSize), Detail: b.detail})
+	}
+	n, e := b.readChecked(p)
+	if b.ctx != nil && (time.Since(b.last) >= time.Second || e != nil) {
+		b.last = time.Now()
+		entry := runLogEntry{Operation: "接收客户端正文", Source: "第三方客户端", Result: "接收中", ReceivedBytes: b.state.bodyBytes, DurationMs: time.Since(b.started).Milliseconds(), BytesPerSecond: rateFor(b.state.bodyBytes, time.Since(b.started))}
+		if e == io.EOF {
+			entry.Result = "已接收"
+		} else if e != nil {
+			entry.Result, entry.Error = "失败", e.Error()
+		}
+		logDAV(b.ctx, entry)
+	}
+	if e != nil && e != io.EOF {
+		b.state.aborted = true
+		b.state.err = e
+	}
+	return n, e
+}
+
+func (b *davBody) readChecked(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	s := b.state
+	s.bodyBytes += int64(n)
+	// Hold the last bytes until EOF. A LimitReader would hide excess chunks
+	// and a missing terminator, possibly completing the last cloud part.
+	if err == nil && n > 0 && s.bodyBytes == s.expectedSize {
+		var extra [1]byte
+		var count int
+		count, err = io.ReadFull(b.ReadCloser, extra[:])
+		s.bodyBytes += int64(count)
+	}
+	if err != nil && err != io.EOF {
+		// io.Copy writes n bytes even on error. Keep the failed block out of
+		// the upload and preserve the existing timeout and size-limit status.
+		var status *davStatusError
+		var limit *http.MaxBytesError
+		if errors.As(err, &status) || errors.As(err, &limit) {
+			return 0, err
+		}
+		return 0, &davStatusError{Code: http.StatusBadRequest, Message: "客户端上传正文读取失败", Err: err}
+	}
+	if s.expectedSize >= 0 && (s.bodyBytes > s.expectedSize || err == io.EOF && s.bodyBytes != s.expectedSize) {
+		return 0, &davStatusError{Code: http.StatusBadRequest, Message: "上传正文与声明长度不符"}
+	}
+	return n, err
+}
 
 // Arm the socket deadline only while waiting for client bytes. Cloud writes,
 // queueing and memory backpressure between reads do not consume this timeout.

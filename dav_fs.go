@@ -88,7 +88,7 @@ type davRequestState struct {
 	err           error
 	aborted       bool
 	bodyBytes     int64
-	contentLength int64
+	expectedSize  int64 // PUT file size, independent of HTTP framing. -1 means unknown.
 	copySize      int64
 	copySource    *davEntry
 	method        string
@@ -103,6 +103,12 @@ func davState(ctx context.Context) *davRequestState {
 	s, _ := ctx.Value(davRequestKey{}).(*davRequestState)
 	return s
 }
+
+func (s *davRequestState) uploadFailed() bool {
+	return s != nil && (s.aborted || s.err != nil ||
+		(s.method == "PUT" && s.expectedSize >= 0 && s.bodyBytes != s.expectedSize))
+}
+
 func davCloudError(ctx context.Context, e error) error {
 	if e == nil {
 		return nil
@@ -461,10 +467,10 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 		mode := f.uploadStorage(p.mount)
 		if f.transfers != nil && (mode == "memory" || mode == "auto") {
 			if state := davState(ctx); state != nil && state.method == "PUT" {
-				if mode == "auto" && state.contentLength < 0 {
+				if mode == "auto" && state.expectedSize < 0 {
 					logDAV(ctx, runLogEntry{Operation: "上传缓存选择", Source: "本机", Result: "磁盘兼容", Detail: "内存优先：客户端未声明总长度，使用已选择的磁盘兼容方案"})
 				} else {
-					file, err := f.openMemoryFile(ctx, name, p, base, old, state.contentLength)
+					file, err := f.openMemoryFile(ctx, name, p, base, old, state.expectedSize)
 					if err == nil {
 						return file, nil
 					}
@@ -486,7 +492,7 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 		if state := davState(ctx); state != nil {
 			switch state.method {
 			case "PUT":
-				expected = state.contentLength
+				expected = state.expectedSize
 			case "COPY":
 				expected = state.copySize
 			}
@@ -728,7 +734,7 @@ func (d *davFile) Close() (err error) {
 	}()
 	logDAV(d.ctx, runLogEntry{Operation: "本地暂存", Source: "本机磁盘", Result: "写入结束", Bytes: d.spoolBytes, DurationMs: time.Since(d.spoolStarted).Milliseconds(), DiskWriteMs: d.spoolWriteTime.Milliseconds(), Detail: "阶段耗时含客户端收包；磁盘实际 Write 累计耗时单独记录"})
 	s := davState(d.ctx)
-	if d.failed || d.ctx.Err() != nil || (s != nil && (s.aborted || s.err != nil || (s.method == "PUT" && s.contentLength >= 0 && s.bodyBytes != s.contentLength))) {
+	if d.failed || d.ctx.Err() != nil || s.uploadFailed() {
 		return errors.New("上传未完整接收，未提交云端目标；暂存正文交由终结清理")
 	}
 	if s != nil && s.method == "COPY" && s.copySize >= 0 && fiSize(d.tmp) != s.copySize {

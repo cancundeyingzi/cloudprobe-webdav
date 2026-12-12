@@ -18,7 +18,7 @@ type memoryUploadResult struct {
 
 func (f *davFS) openMemoryFile(ctx context.Context, name string, parent davNode, base string, old *davEntry, size int64) (*davFile, error) {
 	if size < 0 {
-		return nil, davLocalError(ctx, http.StatusLengthRequired, "纯内存上传需要 Content-Length")
+		return nil, davLocalError(ctx, http.StatusLengthRequired, davLengthRequired)
 	}
 	if size > f.maxUpload {
 		return nil, davLocalError(ctx, http.StatusRequestEntityTooLarge, "文件超过上传上限")
@@ -136,7 +136,7 @@ func (d *davFile) closeMemory() (err error) {
 	source := d.memory
 	var inputErr error
 	state := davState(d.ctx)
-	if d.failed || d.ctx.Err() != nil || state != nil && (state.aborted || state.err != nil || state.contentLength >= 0 && state.bodyBytes != state.contentLength) {
+	if d.failed || d.ctx.Err() != nil || state.uploadFailed() {
 		inputErr = errors.New("客户端上传不完整或已取消，未提交目标文件")
 	} else {
 		inputErr = source.FinishInput()
@@ -155,6 +155,10 @@ func (d *davFile) closeMemory() (err error) {
 		}
 		logDAV(d.ctx, entry)
 	}()
+	// Joining the canceled cloud worker must not mask a client body error.
+	if state != nil && state.aborted {
+		return state.err
+	}
 	if result.err != nil {
 		return davCloudError(d.ctx, result.err)
 	}

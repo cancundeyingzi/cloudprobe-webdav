@@ -72,11 +72,13 @@ func assertMemoryMetadataOnly(t *testing.T, spool string, body []byte) {
 }
 
 func TestMemoryCheckpointFullPUTReplayAndChangedContent(t *testing.T) {
-	for _, test := range []struct{ changed, legacy bool }{{}, {changed: true}, {legacy: true}} {
+	for _, test := range []struct{ changed, legacy, chunked bool }{{}, {changed: true}, {legacy: true}, {chunked: true}} {
 		changed := test.changed
 		name := strconv.FormatBool(changed)
 		if test.legacy {
 			name = "legacy-envelope"
+		} else if test.chunked {
+			name = "chunked-replay"
 		}
 		t.Run(name, func(t *testing.T) {
 			fixture, drive := newQuarkFixture(t)
@@ -129,7 +131,23 @@ func TestMemoryCheckpointFullPUTReplayAndChangedContent(t *testing.T) {
 					t.Fatal("mismatched replay committed")
 				}
 			}
-			wantDAV(t, server.URL, "PUT", "/联通云盘-1/file.bin", string(body), 201, nil)
+			if test.chunked {
+				// Resume a standard PUT through CD2. A truncated attempt must
+				// neither replace the target nor retire acknowledged parts.
+				headers := map[string]string{davExpectedLengthHeader: strconv.Itoa(len(body))}
+				for _, attempt := range []struct{ size, want int }{{len(body) - 1, 400}, {len(body), 201}} {
+					reader := io.NopCloser(bytes.NewReader(body[:attempt.size]))
+					code, msg, _ := davRequest(t, server.URL, "PUT", "/联通云盘-1/file.bin", reader, headers)
+					if code != attempt.want {
+						t.Fatalf("chunked replay got HTTP %d, want %d: %s", code, attempt.want, msg)
+					}
+					if code == 400 && string(wantDAV(t, server.URL, "GET", "/联通云盘-1/file.bin", "", 200, nil)) != "original" {
+						t.Fatal("truncated replay replaced original")
+					}
+				}
+			} else {
+				wantDAV(t, server.URL, "PUT", "/联通云盘-1/file.bin", string(body), 201, nil)
+			}
 			if got := wantDAV(t, server.URL, "GET", "/联通云盘-1/file.bin", "", 200, nil); !bytes.Equal(got, body) {
 				t.Fatal("recovered content differs")
 			}

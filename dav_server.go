@@ -305,7 +305,7 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	started := time.Now()
-	state := &davRequestState{method: r.Method, contentLength: r.ContentLength, copySize: -1, externalRange: r.Header.Get("Range") != ""}
+	state := &davRequestState{method: r.Method, expectedSize: -1, copySize: -1, externalRange: r.Header.Get("Range") != ""}
 	r = r.WithContext(context.WithValue(r.Context(), davRequestKey{}, state))
 	var runtime *runtimeLog
 	if s.manager != nil && s.manager.app != nil {
@@ -462,6 +462,18 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(rw, "此挂载为只读或路径不存在", 403)
 			return
 		}
+		if r.Method == http.MethodPut {
+			size, err := davUploadSize(r)
+			if err != nil {
+				http.Error(rw, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if size > s.fs.maxUpload {
+				http.Error(rw, "文件超过配置的上传上限", http.StatusRequestEntityTooLarge)
+				return
+			}
+			state.expectedSize = size
+		}
 		targets := []string{target}
 		if r.Method == "COPY" || r.Method == "MOVE" {
 			targets = []string{strings.TrimPrefix(r.URL.Path, "/dav"), state.destination}
@@ -498,8 +510,8 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Method == "PUT" {
 			if s.fs.memoryUploadAt(target) {
-				if r.ContentLength < 0 {
-					http.Error(rw, "纯内存上传需要客户端提供文件总长度 Content-Length", http.StatusLengthRequired)
+				if state.expectedSize < 0 {
+					http.Error(rw, davLengthRequired, http.StatusLengthRequired)
 					return
 				}
 				for _, m := range s.fs.mountSnapshot() {
@@ -508,10 +520,6 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
-			}
-			if r.ContentLength > s.fs.maxUpload {
-				http.Error(rw, "文件超过配置的上传上限", 413)
-				return
 			}
 			if r.Header.Get("Content-Range") != "" {
 				http.Error(rw, "不支持 WebDAV 局部 PUT；请提交完整文件", 501)
@@ -523,7 +531,16 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(s.fs.freshReadContext(r.Context()))
 	}
 	if r.Method == "PUT" {
-		r.Body = &davBody{ReadCloser: http.MaxBytesReader(rw, r.Body, s.fs.maxUpload), state: state, ctx: logCtx}
+		r.Body = &davBody{ReadCloser: http.MaxBytesReader(rw, r.Body, s.fs.maxUpload), state: state, ctx: logCtx, detail: davUploadDetail(r, state.expectedSize)}
+		// A zero-byte upload has no final data block to hold back. Check the
+		// terminating chunk before a provider can create an empty object.
+		if state.expectedSize == 0 && r.ContentLength < 0 {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				http.Error(rw, s.safeError(err), http.StatusBadRequest)
+				return
+			}
+			r.Body = http.NoBody
+		}
 	} else {
 		r.Body = http.MaxBytesReader(rw, r.Body, 1<<20)
 	}
@@ -540,37 +557,6 @@ func (s *davService) safeError(e error) string {
 		return ""
 	}
 	return s.redact(e.Error())
-}
-
-type davBody struct {
-	io.ReadCloser
-	state         *davRequestState
-	ctx           context.Context
-	started, last time.Time
-}
-
-func (b *davBody) Read(p []byte) (int, error) {
-	if b.started.IsZero() {
-		b.started, b.last = time.Now(), time.Now()
-		logDAV(b.ctx, runLogEntry{Operation: "接收客户端正文", Source: "第三方客户端", Result: "开始", Bytes: max(int64(0), b.state.contentLength)})
-	}
-	n, e := b.ReadCloser.Read(p)
-	b.state.bodyBytes += int64(n)
-	if b.ctx != nil && (time.Since(b.last) >= time.Second || e != nil) {
-		b.last = time.Now()
-		entry := runLogEntry{Operation: "接收客户端正文", Source: "第三方客户端", Result: "接收中", ReceivedBytes: b.state.bodyBytes, DurationMs: time.Since(b.started).Milliseconds(), BytesPerSecond: rateFor(b.state.bodyBytes, time.Since(b.started))}
-		if e == io.EOF {
-			entry.Result = "已接收"
-		} else if e != nil {
-			entry.Result, entry.Error = "失败", e.Error()
-		}
-		logDAV(b.ctx, entry)
-	}
-	if e != nil && e != io.EOF {
-		b.state.aborted = true
-		b.state.err = e
-	}
-	return n, e
 }
 
 type davResponse struct {

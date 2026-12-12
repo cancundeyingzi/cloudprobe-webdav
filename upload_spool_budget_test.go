@@ -112,6 +112,11 @@ func TestSpoolBudgetHTTPPutAndCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantDAV(t, server.URL, "PUT", root+"/known", "123456", 507, nil)
+	// The hint must reserve all six bytes before reading even a short body.
+	short := io.NopCloser(strings.NewReader("1"))
+	if code, msg, _ := davRequest(t, server.URL, "PUT", root+"/hinted", short, map[string]string{davExpectedLengthHeader: "6"}); code != 507 {
+		t.Fatalf("expected admission rejection for hinted size, got %d: %s", code, msg)
+	}
 	// Wrapping the reader leaves its length unknown to net/http.
 	body := io.LimitReader(strings.NewReader("123456"), 6)
 	if code, message, _ := davRequest(t, server.URL, "PUT", root+"/chunked", body, nil); code != 507 {
