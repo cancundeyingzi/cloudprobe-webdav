@@ -43,9 +43,10 @@ type overwriteLocation struct {
 }
 
 type overwriteObject struct {
-	ID        string `json:"id"`
-	ETag      string `json:"etag"`
-	Directory bool   `json:"directory,omitempty"`
+	ID        string      `json:"id"`
+	ETag      string      `json:"etag"`
+	Directory bool        `json:"directory,omitempty"`
+	Proof     renameProof `json:"rename_proof,omitzero"`
 }
 
 type overwriteRecord struct {

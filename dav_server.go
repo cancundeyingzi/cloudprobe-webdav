@@ -89,6 +89,7 @@ type davManager struct {
 	mountInputs       map[string]davMountInput
 	fs                *davFS
 	generatedPassword string
+	generation        uint64 // Distinguishes credentials retained by a GUI tab across listener restarts.
 	loads             map[string]davLoadState
 	attempted         map[string]guiAccount
 	// Test transports may replace provider HTTP/bridge requests without bypassing Start.
@@ -156,7 +157,7 @@ func (d *davManager) Status() map[string]any {
 		}
 		d.app.mu.Unlock()
 	}
-	return map[string]any{"generated_password": d.generatedPassword, "account_loads": cloneLoadStates(d.loads), "running": d.run != nil, "listen": d.config.Listen, "port": d.config.Port, "username": d.config.Username, "has_password": d.config.PasswordHash != "", "max_upload_mib": d.config.MaxUploadMiB, "upload_concurrency": uploadConcurrency(d.config.UploadConcurrency), "upload_mode": uploadMode(d.config.UploadMode), "transfer_settings": d.config.transferOptions.defaults(), "transfer_queues": d.transfers.status(), "urls": append([]string{}, d.urls...), "mounts": mounts, "saved_mounts": saved, "activity": append([]davActivity{}, d.activity...), "active": d.active, "last_error": d.lastError, "config_error": d.configError}
+	return map[string]any{"generation": d.generation, "generated_password": d.generatedPassword, "account_loads": cloneLoadStates(d.loads), "running": d.run != nil, "listen": d.config.Listen, "port": d.config.Port, "username": d.config.Username, "has_password": d.config.PasswordHash != "", "max_upload_mib": d.config.MaxUploadMiB, "upload_concurrency": uploadConcurrency(d.config.UploadConcurrency), "upload_mode": uploadMode(d.config.UploadMode), "transfer_settings": d.config.transferOptions.defaults(), "transfer_queues": d.transfers.status(), "urls": append([]string{}, d.urls...), "mounts": mounts, "saved_mounts": saved, "activity": append([]davActivity{}, d.activity...), "active": d.active, "last_error": d.lastError, "config_error": d.configError}
 }
 func (d *davManager) Stop() {
 	if d == nil {
@@ -167,6 +168,9 @@ func (d *davManager) Stop() {
 	d.mu.Lock()
 	run := d.run
 	d.run = nil
+	if run != nil {
+		d.generation++
+	}
 	d.mu.Unlock()
 	if run != nil {
 		run.stop()
@@ -271,7 +275,7 @@ func writePrivateBytes(file string, b []byte) error {
 	if e != nil {
 		return e
 	}
-	return os.Rename(tmp.Name(), file)
+	return replacePrivateFile(tmp.Name(), file)
 }
 
 type davService struct {
@@ -363,6 +367,7 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if code := s.authenticationStatus(r); code != 0 {
 		rw.Header().Set("Connection", "close")
 		if code == http.StatusUnauthorized {
+			state.err = davAuthDiagnostic(r)
 			rw.Header().Set("WWW-Authenticate", `Basic realm="CloudProbe WebDAV", charset="UTF-8"`)
 			http.Error(rw, "需要 WebDAV 用户名和密码", code)
 		} else {
@@ -685,6 +690,10 @@ func (g *guiApp) davAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != "POST" {
 		http.Error(w, "POST required", 405)
+		return
+	}
+	if r.URL.Path == "/api/webdav/review-backup" {
+		g.reviewBackupAPI(w, r)
 		return
 	}
 	if r.URL.Path == "/api/webdav/retry" {

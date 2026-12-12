@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"golang.org/x/net/webdav"
 )
 
 type checkpointHistory struct {
@@ -137,10 +135,10 @@ func (c *uploadCheckpoint) retireCloud(ctx context.Context, m *davMount, parent,
 			return errors.New("备份记录缺少原对象身份，保留事务")
 		}
 	}
-	if backup != nil && !sameCheckpointObject(*backup, *original) {
+	if backup != nil && !c.matchesBackup(m.Provider, *original, *backup) {
 		return errors.New("旧备份身份或内容版本已变化，保留事务")
 	}
-	finalIsUploaded := target != nil && uploaded != nil && sameCheckpointObject(*target, *uploaded)
+	finalIsUploaded := target != nil && uploaded != nil && c.matchesPublished(m.Provider, *uploaded, *target)
 	if target == nil && original != nil {
 		if backup == nil {
 			return errors.New("原目标和备份均未确认，不能丢弃恢复关系")
@@ -158,7 +156,7 @@ func (c *uploadCheckpoint) retireCloud(ctx context.Context, m *davMount, parent,
 		if e != nil {
 			return e
 		}
-		if target == nil || !sameCheckpointObject(*target, *original) || remaining != nil {
+		if target == nil || !sameRenamedFile(m.Provider, *original, *target) || remaining != nil {
 			return errors.Join(moveErr, errors.New("原目标恢复未核验，保留事务"))
 		}
 		backup = nil
@@ -239,18 +237,11 @@ func (g *guiApp) retireCheckpointCloud(ctx context.Context, c *uploadCheckpoint)
 	defer cancel()
 	ctx = context.WithValue(ctx, davRequestKey{}, &davRequestState{})
 	ctx = newRunTrace(ctx, g.runLog, "放弃续传", c.data.Target)
-	release, err := s.fs.reserve(ctx, c.data.Target)
+	release, err := s.reserveCheckpointPaths(ctx, &c.data)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if s.handler != nil && s.handler.LockSystem != nil {
-		token, e := s.handler.LockSystem.Create(time.Now(), webdav.LockDetails{Root: c.data.Target, Duration: time.Minute, ZeroDepth: true})
-		if e != nil {
-			return &davStatusError{Code: 423, Message: "目标仍被客户端锁定，保留旧事务"}
-		}
-		defer s.handler.LockSystem.Unlock(time.Now(), token)
-	}
 	s.fs.refreshPath(c.data.Target)
 	parent, name, err := s.fs.parent(ctx, c.data.Target)
 	if err != nil {

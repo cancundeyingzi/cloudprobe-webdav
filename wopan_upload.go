@@ -45,6 +45,15 @@ type wopanCheckpointSession struct {
 	PartSize                      int64
 }
 
+// The native upload2C endpoint rejects a zero-byte part. Refuse it before
+// creating a resume task or moving an existing destination to a backup.
+func checkWopanUploadSize(ctx context.Context, drive davDrive, size int64) error {
+	if size == 0 && nativeWopanDrive(drive) != nil {
+		return davLocalError(ctx, http.StatusUnprocessableEntity, "当前联通云盘上传通道不支持 0 字节文件，请跳过空文件或写入内容后重试")
+	}
+	return nil
+}
+
 func uploadConcurrency(n int) int {
 	if n >= 1 && n <= 16 {
 		return n

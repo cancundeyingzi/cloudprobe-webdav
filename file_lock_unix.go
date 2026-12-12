@@ -11,6 +11,10 @@ import (
 
 const lockRetryDelay = 20 * time.Millisecond
 
+func replacePrivateFile(tmp, name string) error {
+	return os.Rename(tmp, name)
+}
+
 func fileLockBusy(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK)
 }

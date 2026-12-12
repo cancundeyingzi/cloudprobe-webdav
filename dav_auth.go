@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"runtime"
@@ -55,6 +57,53 @@ func newDAVAuthenticator() *davAuthenticator {
 	_, err := rand.Read(a.secret[:])
 	a.ready = err == nil
 	return a
+}
+
+// Keep the client challenge uniform. Only the local activity log distinguishes
+// an anonymous WebDAV discovery probe from rejected credentials.
+func davAuthDiagnostic(r *http.Request) error {
+	if r.Header.Get("Authorization") == "" {
+		return errors.New("客户端未发送认证信息，首次探测后请使用 WebDAV 用户名和密码重试")
+	}
+	if _, _, ok := r.BasicAuth(); !ok {
+		return errors.New("客户端未发送有效的 HTTP Basic 认证信息")
+	}
+	return errors.New("WebDAV 用户名或密码不匹配，请核对当前服务的连接信息")
+}
+
+// Return a crypto/subtle result so both comparisons can be combined without
+// branching on the validity of either the username or the password.
+func davPasswordMatch(password, saltHex, hashHex string) int {
+	salt, err := hex.DecodeString(saltHex)
+	if err != nil {
+		return 0
+	}
+	want, err := hex.DecodeString(hashHex)
+	if err != nil || len(want) != sha256.Size {
+		return 0
+	}
+	got, err := pbkdf2.Key(sha256.New, password, salt, 100000, sha256.Size)
+	if err != nil {
+		return 0
+	}
+	return subtle.ConstantTimeCompare(got, want)
+}
+
+// A restored protected value may belong to a different revision of webdav.json.
+// Only offer it for copying when this listener will accept it.
+func (cfg davSavedConfig) verifiedGeneratedPassword() string {
+	if cfg.GeneratedPassword == "" {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(cfg.GeneratedPassword)
+	if err != nil {
+		return ""
+	}
+	plain, err := unprotectLocal(raw)
+	if err != nil || len(plain) > 512 || davPasswordMatch(string(plain), cfg.Salt, cfg.PasswordHash) != 1 {
+		return ""
+	}
+	return string(plain)
 }
 
 func (s *davService) authenticationStatus(r *http.Request) (code int) {
@@ -136,20 +185,9 @@ func (s *davService) authenticationStatus(r *http.Request) (code int) {
 	if r.Context().Err() != nil {
 		return http.StatusRequestTimeout
 	}
-	salt, err := hex.DecodeString(s.salt)
-	if err != nil {
-		return http.StatusUnauthorized
-	}
-	want, err := hex.DecodeString(s.passwordHash)
-	if err != nil || len(want) != 32 {
-		return http.StatusUnauthorized
-	}
-	got, err := pbkdf2.Key(sha256.New, p, salt, 100000, 32)
-	if err != nil {
-		return http.StatusUnauthorized
-	}
+	passwordOK := davPasswordMatch(p, s.salt, s.passwordHash)
 	uh, wh := sha256.Sum256([]byte(u)), sha256.Sum256([]byte(s.username))
-	if subtle.ConstantTimeCompare(uh[:], wh[:])&subtle.ConstantTimeCompare(got, want) != 1 {
+	if subtle.ConstantTimeCompare(uh[:], wh[:])&passwordOK != 1 {
 		return http.StatusUnauthorized
 	}
 	a.mu.Lock()

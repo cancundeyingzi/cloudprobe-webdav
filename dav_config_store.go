@@ -61,6 +61,7 @@ func (d *davManager) loadConfig() error {
 	cfg, err := readDAVConfig(filepath.Join(d.app.data, "webdav.json"))
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.generatedPassword = ""
 	if err != nil {
 		d.configError = "WebDAV 配置读取失败，原文件已保留；请重新读取修复后的配置，或先备份再重置：" + err.Error()
 		return errors.New(d.configError)

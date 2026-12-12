@@ -28,6 +28,8 @@ type uploadCheckpointData struct {
 	Uploaded        *davEntry        `json:"uploaded,omitempty"`
 	Original        *davEntry        `json:"original,omitempty"`
 	Backup          string           `json:"backup,omitempty"`
+	BackupETag      string           `json:"backup_etag,omitempty"`
+	MountRoot       string           `json:"mount_root,omitempty"`
 	Target          string           `json:"target"`
 	Provider        string           `json:"provider"`
 	Channel         cloudChannelID   `json:"channel,omitempty"`
@@ -244,6 +246,7 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 			c.data.Uploaded = nil
 			c.data.UploadedVersion = ""
 			c.data.Backup = ""
+			c.data.BackupETag = ""
 			c.data.Original = d.original
 			c.data.OriginalVersion = ""
 			if d.original != nil {
@@ -340,51 +343,7 @@ func (d *davFile) uploadWithCheckpoint(c *uploadCheckpoint) (davEntry, error) {
 	// identity before feeding it to the existing guarded commit path.
 	original := c.namespace.davEntry(c.data.Original)
 	if c.data.Uploaded != nil {
-		uploaded := c.namespace.davEntry(c.data.Uploaded)
-		entries, err := listWithNativeIdentity(directoryLogContext(d.ctx), m.drive, d.node.parent)
-		if err != nil {
-			return davEntry{}, err
-		}
-		var staged, backup *davEntry
-		for _, it := range entries {
-			if it.Size == c.data.Size && sameCheckpointObject(it, *uploaded) {
-				if it.Name == d.node.entry.Name {
-					if err := d.confirmCommittedObject(*uploaded, c.data.Size); err != nil {
-						return davEntry{}, err
-					}
-					if c.data.Backup != "" {
-						if err := d.cleanUploadBackup(c.data.Backup, original); err != nil {
-							return davEntry{}, err
-						}
-					}
-					return it, nil
-				}
-				if it.Name == c.data.Stage {
-					copy := it
-					staged = &copy
-				}
-			}
-			if original != nil && it.Name == c.data.Backup && sameCheckpointObject(it, *original) {
-				copy := it
-				backup = &copy
-			}
-		}
-		if staged != nil {
-			if backup != nil && d.original == nil {
-				if err := d.checkUploadTarget(nil); err != nil {
-					return davEntry{}, err
-				}
-				if err := m.drive.Move(d.ctx, *backup, "", d.node.entry.Name); err != nil {
-					return davEntry{}, err
-				}
-			}
-			if err := d.checkUploadTarget(original); err != nil {
-				return davEntry{}, err
-			}
-			d.original = original
-			return *staged, nil
-		}
-		return davEntry{}, errors.New("已上传临时对象已移动或消失，保留续传记录等待核验；未重放上传")
+		return d.resumeUploaded(c, original)
 	}
 	if err := d.checkUploadTarget(original); err != nil {
 		return davEntry{}, err

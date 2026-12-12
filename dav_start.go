@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/webdav"
@@ -135,6 +136,7 @@ func configureDAVMounts(in *davStartInput, cfg *davSavedConfig, previous davSave
 }
 
 type davServerRun struct {
+	recovery sync.WaitGroup
 	ctx      context.Context
 	cancel   context.CancelFunc
 	listener net.Listener
@@ -153,6 +155,7 @@ func (run *davServerRun) stop() {
 		_ = run.server.Close()
 	}
 	<-run.done
+	run.recovery.Wait()
 }
 
 func (d *davManager) serveDAV(run *davServerRun) {
@@ -163,10 +166,18 @@ func (d *davManager) serveDAV(run *davServerRun) {
 		_ = run.server.Close()
 	}
 	d.mu.Lock()
+	// Startup registers the recovery workers while publishing d.run under
+	// this mutex. Do not expose a vacant generation before those workers end.
+	if d.run == run {
+		d.mu.Unlock()
+		run.recovery.Wait()
+		d.mu.Lock()
+	}
 	defer d.mu.Unlock()
 	run.err = err
 	if d.run == run {
 		d.run = nil
+		d.generation++
 		if unexpected && !errors.Is(err, http.ErrServerClosed) {
 			d.lastError = d.app.redactDAV(err.Error())
 		}
@@ -176,6 +187,7 @@ func (d *davManager) serveDAV(run *davServerRun) {
 
 func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig, previous []davSavedMount) error {
 	g := d.app
+	password := cfg.verifiedGeneratedPassword()
 	if d.overwrites == nil {
 		d.overwrites = openOverwriteJournal(filepath.Join(g.data, "webdav-overwrites"))
 		if d.overwrites.loadErr != nil {
@@ -205,6 +217,8 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig, prev
 		}
 	}}
 	serviceCtx, cancel := context.WithCancel(context.Background())
+	fs.locks = handler.LockSystem
+	fs.loadPendingUploads()
 	service := &davService{manager: d, fs: fs, handler: handler, username: cfg.Username, salt: cfg.Salt, passwordHash: cfg.PasswordHash}
 	ready := make(chan struct{})
 	server := &http.Server{Handler: service, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
@@ -253,20 +267,17 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig, prev
 	d.attempted = map[string]guiAccount{}
 	d.retryAt = map[string]time.Time{}
 	d.retryDelay = map[string]time.Duration{}
-	d.generatedPassword = ""
-	if raw, err := base64.StdEncoding.DecodeString(cfg.GeneratedPassword); err == nil && len(raw) > 0 {
-		if plain, err := unprotectLocal(raw); err == nil {
-			d.generatedPassword = string(plain)
-		}
-	}
+	d.generatedPassword = password
+	d.generation++
 	d.transfers = transfers
 	d.mounts = mounts
 	d.run = run
+	run.recovery.Go(func() { d.watchOverwriteRecovery(serviceCtx, fs) })
+	run.recovery.Go(func() { service.watchUploadCommits(serviceCtx) })
 	d.urls = davURLs(in.Listen, in.Port)
 	d.lastError = ""
 	d.mu.Unlock()
 	go d.watchMounts(serviceCtx)
-	go d.watchOverwriteRecovery(serviceCtx, fs)
 	g.event(fmt.Sprintf("WebDAV 已启动，挂载 %d 个云盘", len(mounts)))
 	return nil
 }

@@ -131,11 +131,36 @@ function openListPayload(account) {
   return {enabled:r.enabled.checked,address:r.address.value.trim(),root:r.root.value.trim(),token:r.token.value,meta_password:r.meta_password.value,verify_write:r.verify_write.checked};
 }
 
+function renderLegacyBackup(host, task) {
+  const row = document.createElement('div'), text = document.createElement('p');
+  text.textContent = '覆盖待核对 · ' + task.target + ' · 备份 ' + task.backup;
+  text.style.overflowWrap = 'anywhere';
+  const button = document.createElement('button');
+  button.className = 'small';
+  button.textContent = '核对并处理';
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const info = await api('webdav/review-backup', {id: task.id});
+      const question = info.intact ? '原路径的文件 ID 与记录一致，未发现备份。请先在云盘核对内容并确认操作已停止。仅结束本机待核验记录？\n' + info.target :
+        ['旧记录缺少内容版本，请先在联通云盘中核对备份。', info.backup + ' · ' + bytes(info.size),
+        '恢复到 ' + info.target, '确认备份内容无误，恢复原文件名？原路径必须为空。'].join('\n');
+      if (!confirm(question)) return;
+      await api('webdav/review-backup', {id: task.id, etag: info.etag, restore: true});
+      await refreshUploadResume();
+    } catch (e) { notice(e.message); }
+    finally { button.disabled = false; }
+  };
+  row.append(text, button);
+  host.append(row);
+}
+
 async function refreshUploadResume() {
   const host = $('resume-tasks');
   try {
     const data = await api('upload-resume', null, 'GET');
     host.replaceChildren();
+    for (const backup of data.legacy_backups || []) renderLegacyBackup(host, backup);
     for (const task of data.tasks || []) {
       const row = document.createElement('div'), text = document.createElement('p');
       text.textContent = (task.target || task.id) + ' · ' + (task.mode === 'memory' ? '正文纯内存' : '磁盘兼容') + ' · ' + task.state + ' · 云端已确认 ' + bytes(task.confirmed || 0) + ' / ' + bytes(task.size || 0);

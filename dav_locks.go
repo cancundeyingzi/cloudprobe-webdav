@@ -135,6 +135,10 @@ func (f *davFS) reserveOnMounts(ctx context.Context, mounts []*davMount, targets
 		return nil, davLocalError(ctx, http.StatusRequestTimeout, "请求已取消或超时，未执行写入")
 	}
 	if err == nil {
+		if pendingErr := f.checkPendingUploads(ctx, mounts, targets); pendingErr != nil {
+			release()
+			return nil, pendingErr
+		}
 		if pendingErr := f.checkPendingOverwrites(ctx, mounts, targets); pendingErr != nil {
 			release()
 			return nil, pendingErr

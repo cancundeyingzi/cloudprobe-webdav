@@ -64,9 +64,15 @@ func removeWithNativeIdentity(ctx context.Context, d davDrive, entry davEntry) e
 	return d.Remove(ctx, entry)
 }
 
-func overwriteIdentity(entry davEntry) overwriteObject {
+func overwriteValidator(entry davEntry) overwriteObject {
 	tag, _ := (davInfo{entry}).ETag(context.Background())
 	return overwriteObject{ID: entry.ID, ETag: tag, Directory: entry.Directory}
+}
+
+func overwriteIdentity(entry davEntry) overwriteObject {
+	obj := overwriteValidator(entry)
+	obj.Proof = fileRenameProof(entry)
+	return obj
 }
 
 func (o overwriteObject) identifies(entry *davEntry) bool {
@@ -74,7 +80,13 @@ func (o overwriteObject) identifies(entry *davEntry) bool {
 }
 
 func (o overwriteObject) matches(entry *davEntry) bool {
-	return o.identifies(entry) && o.ETag == overwriteIdentity(*entry).ETag
+	return o.identifies(entry) && o.ETag == overwriteValidator(*entry).ETag
+}
+
+// Only the destination of a dispatched rename may have a new timestamp.
+// Once that version has been observed, ordinary comparisons stay exact.
+func (o overwriteObject) matchesRename(provider string, entry *davEntry) bool {
+	return o.matches(entry) || !o.Directory && o.identifies(entry) && o.Proof.matches(provider, entry)
 }
 
 func (o overwriteObject) ownsCopy(entry *davEntry) bool {
@@ -86,13 +98,28 @@ func (o overwriteObject) ownsCopy(entry *davEntry) bool {
 	return o.matches(entry)
 }
 
+func (o overwriteObject) ownsRenamedCopy(provider string, entry *davEntry) bool {
+	if o.Directory {
+		return o.identifies(entry)
+	}
+	return o.matchesRename(provider, entry)
+}
+
+func (r overwriteRecord) ownsCopyTarget(entry *davEntry) bool {
+	if r.Phase == overwritePublishing {
+		return r.Result.ownsRenamedCopy(r.Mount.Provider, entry)
+	}
+	return r.Result.ownsCopy(entry)
+}
+
 // The root's name and ETag can change on rename. The digest covers descendants
 // only, and callers check that the root still has the expected object ID.
 func overwriteTreeVersion(ctx context.Context, drive davDrive, id string) (string, error) {
 	digest := sha256.New()
 	encode := json.NewEncoder(digest)
 	err := walkOverwriteTree(ctx, drive, id, func(name string, entry davEntry) error {
-		return encode.Encode([]any{name, overwriteIdentity(entry)})
+		// Keep v1 subtree digests stable. Descendants are not renamed.
+		return encode.Encode([]any{name, overwriteValidator(entry)})
 	})
 	if err != nil {
 		return "", err
@@ -169,7 +196,7 @@ func (o *davOverwrite) snapshot(ctx context.Context) (overwriteSnapshot, error) 
 	r := o.record
 	entries, err := listWithNativeIdentity(directoryLogContext(ctx), o.mount.drive, r.Target.Parent)
 	if err != nil {
-		return overwriteSnapshot{}, err
+		return overwriteSnapshot{}, fmt.Errorf("%w：%w", errOverwriteListing, err)
 	}
 	var s overwriteSnapshot
 	for _, item := range []struct {
@@ -192,16 +219,21 @@ func sameObservedEntry(before, after *davEntry) bool {
 	if before == nil {
 		return after == nil
 	}
-	return overwriteIdentity(*before).matches(after)
+	return overwriteValidator(*before).matches(after)
 }
 
 // originalAt checks identity at a known path. A directory's saved subtree
 // must also be verified before confirming its rename, restoring or deleting it.
 func (o *davOverwrite) originalAt(entry *davEntry) bool {
-	if o.record.Original.Directory {
-		return o.record.Original.identifies(entry)
+	r := o.record
+	if r.Original.Directory {
+		return r.Original.identifies(entry)
 	}
-	return o.record.Original.matches(entry)
+	if entry != nil && (r.Phase == overwritePrepared && entry.Name == r.Backup ||
+		r.Phase == overwriteRestoring && entry.Name == path.Base(r.Target.Path)) {
+		return r.Original.matchesRename(r.Mount.Provider, entry)
+	}
+	return r.Original.matches(entry)
 }
 
 func (o *davOverwrite) verifyDirectorySnapshot(ctx context.Context, s overwriteSnapshot, entry *davEntry, expectedTree string) (overwriteSnapshot, error) {
@@ -225,6 +257,10 @@ func (o *davOverwrite) verifyDirectorySnapshot(ctx context.Context, s overwriteS
 
 func (o *davOverwrite) verifyOriginal(ctx context.Context, s overwriteSnapshot, entry *davEntry) (overwriteSnapshot, error) {
 	if !o.originalAt(entry) {
+		r := o.record
+		if r.Mount.Provider == "wopan" && r.Original.identifies(entry) && r.Original.Proof.FID == "" {
+			return overwriteSnapshot{}, errors.New("旧记录缺少联通文件改名前的内容凭据，无法确认版本，请核对备份与目标内容")
+		}
 		return overwriteSnapshot{}, errors.New("旧目标的对象身份或文件版本不符")
 	}
 	if o.record.Original.Directory {
@@ -233,10 +269,15 @@ func (o *davOverwrite) verifyOriginal(ctx context.Context, s overwriteSnapshot, 
 	return s, nil
 }
 
-func (o *davOverwrite) saveVerifiedBackup(entry *davEntry, phase string) error {
+func (o *davOverwrite) saveVerifiedBackup(s overwriteSnapshot, phase string) error {
 	r := o.record
-	r.Original, r.Phase = overwriteIdentity(*entry), phase
-	if r.Original == o.record.Original && r.Phase == o.record.Phase {
+	r.Original, r.Phase = overwriteIdentity(*s.backup), phase
+	if phase == overwriteRestoring && s.target != nil {
+		// A crash may have interrupted COPY after publication but before
+		// saving the new ETag. Pin it before moving the result aside.
+		r.Result = overwriteIdentity(*s.target)
+	}
+	if r == o.record {
 		return nil
 	}
 	return o.save(r)
@@ -264,6 +305,10 @@ func (o *davOverwrite) error(err error) error {
 }
 
 func (f *davFS) backUpOverwrite(ctx context.Context, s *davRequestState, target davNode) error {
+	return f.backUpOverwriteAttempt(ctx, s, target, true)
+}
+
+func (f *davFS) backUpOverwriteAttempt(ctx context.Context, s *davRequestState, target davNode, allowNewName bool) error {
 	next, err := f.prepareOverwrite(ctx, s, target)
 	if err != nil {
 		return err
@@ -284,6 +329,19 @@ func (f *davFS) backUpOverwrite(ctx context.Context, s *davRequestState, target 
 	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), next.record.backupCheckTimeout())
 	defer cancel()
 	snapshot, err := next.targetSnapshot(check)
+	if err == nil && backupNameRefused(target.mount.Provider, moveErr) && snapshot.backup == nil &&
+		snapshot.partial == nil && next.record.Original.matches(snapshot.target) {
+		if err := next.journal.remove(next.record.ID); err != nil {
+			return davCloudError(ctx, next.error(err))
+		}
+		s.overwrite = nil
+		if !allowNewName || ctx.Err() != nil {
+			return davCloudError(ctx, moveErr)
+		}
+		f.invalidate(target.mount)
+		logDAV(ctx, runLogEntry{Operation: "重新生成备份名", Source: "联通云盘", Result: "原目标未变", Detail: "云端拒绝本机生成的备份名，已确认未执行改名"})
+		return f.backUpOverwriteAttempt(ctx, s, target, false)
+	}
 	if err != nil || snapshot.target != nil || snapshot.partial != nil {
 		return davCloudError(ctx, next.error(errors.Join(errors.New("目标备份结果未确认"), moveErr, err)))
 	}
@@ -291,7 +349,7 @@ func (f *davFS) backUpOverwrite(ctx context.Context, s *davRequestState, target 
 	if err != nil {
 		return davCloudError(ctx, next.error(errors.Join(errors.New("目标备份结果未确认"), moveErr, err)))
 	}
-	if err := next.saveVerifiedBackup(snapshot.backup, overwriteBackedUp); err != nil {
+	if err := next.saveVerifiedBackup(snapshot, overwriteBackedUp); err != nil {
 		return davSpoolError(ctx, next.error(err))
 	}
 	return ctx.Err()
@@ -428,12 +486,23 @@ func recordCopiedChild(ctx context.Context, name string, entry davEntry) error {
 	if len(o.copyEntries)-1 >= maxOverwriteEntries {
 		return davLocalError(ctx, http.StatusInsufficientStorage, "复制目录超过 50000 项核验上限")
 	}
-	o.copyEntries[o.copyPath(name)] = overwriteIdentity(entry)
+	o.copyEntries[o.copyPath(name)] = overwriteValidator(entry)
 	return nil
 }
 
 func (o *davOverwrite) saveCopyResult(ctx context.Context, entry davEntry, phase string) error {
 	r := o.record
+	if phase == overwritePublishing && !entry.Directory {
+		// Uploading the COPY body can be slow. A backup changed since its
+		// initial rename must not authorize publication at the vacant path.
+		s, err := o.targetSnapshot(ctx)
+		if err != nil || s.target != nil || s.partial != nil || !r.Original.matches(s.backup) {
+			return errors.Join(davLocalError(ctx, http.StatusConflict, "COPY 发布前目标、备份或暂存名称已变化"), err)
+		}
+	}
+	if r.Phase == overwritePublishing && !r.ownsCopyTarget(&entry) {
+		return davLocalError(ctx, http.StatusConflict, "COPY 发布后的目标身份或内容已变化，保留备份")
+	}
 	r.Result = overwriteIdentity(entry)
 	r.Phase = phase
 	if err := o.save(r); err != nil {
@@ -521,6 +590,12 @@ func (f *davFS) finishOverwrite(ctx context.Context, state *davRequestState, suc
 	defer cancel()
 	defer f.invalidate(o.mount)
 	if err := o.reconcile(cleanup, success); err != nil {
+		// Only the original client can treat a durable commit as success.
+		// The recovery worker must keep retrying until the journal is removed.
+		if success && o.journal != nil && o.record.Phase == overwriteCommitted && errors.Is(err, errOverwriteCleanupPending) {
+			logDAV(ctx, runLogEntry{Operation: "清理覆盖备份", Source: "云盘写入接口", Result: "已提交，待清理", Path: state.destination, Detail: o.record.Backup, Error: err.Error()})
+			return nil
+		}
 		return o.error(errors.Join(publishErr, err))
 	}
 	if publishErr != nil {

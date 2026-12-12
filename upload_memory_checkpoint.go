@@ -120,7 +120,7 @@ func (d *davFile) finishMemoryCheckpoint(entry davEntry) error {
 	if d.committed == nil {
 		err = d.commitUpload(entry, d.memory.size, d.original)
 	}
-	if err == nil {
+	if err == nil && !d.cleanupPending {
 		if e := cp.complete(); e != nil {
 			logDAV(d.ctx, runLogEntry{Operation: "清理续传记录", Source: "本机", Result: "待清理", Error: e.Error()})
 		}

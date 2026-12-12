@@ -101,6 +101,9 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 			if c.data.Uploaded != nil {
 				state = "正文已上传，待提交核验"
 			}
+			if c.data.committedBackup() {
+				state = "已提交，等待后台核验清理旧备份"
+			}
 			if c.data.Paused {
 				state = "已暂停"
 			}
@@ -120,7 +123,7 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 				c.mu.Unlock()
 			}
 		}
-		respondJSON(w, 200, map[string]any{"tasks": rows})
+		respondJSON(w, 200, map[string]any{"tasks": rows, "legacy_backups": g.legacyBackups()})
 		return
 	}
 	if r.Method != "POST" {

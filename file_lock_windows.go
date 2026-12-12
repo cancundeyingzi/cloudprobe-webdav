@@ -11,6 +11,19 @@ import (
 
 const lockRetryDelay = 20 * time.Millisecond
 
+// Windows may report ACCESS_DENIED instead of a sharing violation when a
+// reader temporarily denies delete sharing. Retry the same synced file for
+// at most 315 ms of backoff. Never remove the last durable copy first.
+func replacePrivateFile(tmp, name string) error {
+	for wait := 5 * time.Millisecond; ; wait *= 2 {
+		err := os.Rename(tmp, name)
+		if err == nil || wait > 160*time.Millisecond || !(fileLockBusy(err) || errors.Is(err, syscall.ERROR_ACCESS_DENIED)) {
+			return err
+		}
+		time.Sleep(wait)
+	}
+}
+
 func fileLockBusy(err error) bool {
 	const (
 		sharingViolation = syscall.Errno(32)

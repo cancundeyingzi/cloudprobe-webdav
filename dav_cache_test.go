@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -186,5 +187,55 @@ func TestDAVCacheInvalidationIsScopedToMount(t *testing.T) {
 	}
 	if _, _, ok := cache.get(&davMount{Alias: "two"}, "0"); ok {
 		t.Fatal("a replacement mount consumed the previous driver's snapshot")
+	}
+}
+
+type delayedDeleteDrive struct {
+	*fakeDAVDrive
+	stale    []davEntry
+	recreate bool
+}
+
+func (d *delayedDeleteDrive) Remove(ctx context.Context, it davEntry) error {
+	if err := d.fakeDAVDrive.Remove(ctx, it); err != nil {
+		return err
+	}
+	d.stale = []davEntry{it}
+	if d.recreate {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.entries["replaced"] = davEntry{Item: Item{ID: "replaced", Name: it.Name, Size: 3}}
+		d.contents["replaced"] = []byte("new")
+		d.parents["replaced"] = "0"
+	}
+	return nil
+}
+
+func (d *delayedDeleteDrive) List(ctx context.Context, dir string) ([]davEntry, error) {
+	if dir == "0" && d.stale != nil {
+		stale := d.stale
+		d.stale = nil
+		return stale, nil
+	}
+	return d.fakeDAVDrive.List(ctx, dir)
+}
+
+func TestWopanDeletedDirectoryIsNotRecached(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recreate=%t", recreate), func(t *testing.T) {
+			srv, base, fs := testDAVService(t, true)
+			fs.mounts[0].drive = &delayedDeleteDrive{fakeDAVDrive: base, recreate: recreate}
+			target := "/联通云盘-1/dir"
+			wantDAV(t, srv.URL, "MKCOL", target, "", 201, nil)
+			wantDAV(t, srv.URL, "DELETE", target, "", 204, nil)
+			if !recreate {
+				wantDAV(t, srv.URL, "HEAD", target, "", 404, nil)
+				return
+			}
+			wantDAV(t, srv.URL, "HEAD", target, "", 200, nil)
+			if got := wantDAV(t, srv.URL, "GET", target, "", 200, nil); !bytes.Equal(got, []byte("new")) {
+				t.Fatal("stale directory hid replacement")
+			}
+		})
 	}
 }

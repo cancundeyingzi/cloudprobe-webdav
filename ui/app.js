@@ -146,7 +146,7 @@ async function api(path,data,method='POST') {
 }
 function selectedAccountReady(){const a=(state.accounts||[]).find(a=>a.key===$('account').value);return !!a}
 function controls(){const ready=selectedAccountReady();$('query-files').disabled=!ready||busy;$('refresh-accounts').disabled=(!state.logged_in&&!state.has_accounts)||busy;$('account').disabled=!(state.accounts||[]).length||busy;$('logout').disabled=!state.logged_in||!state.engine_ready||busy;$('refresh-qr').disabled=!state.engine_ready||state.logged_in||qrLoading;$('poll-login').disabled=!qrLoaded||state.logged_in||polling;$('fetch-file').disabled=!ready||busy||!browseSnapshot||!selected||selected.directory;$('export-results').disabled=!state.has_result||busy;$('back-dir').disabled=!historyDirs.length||busy;davControls();quarkControls();if(stopped)document.querySelectorAll('button,input,select,textarea').forEach(control=>control.disabled=true)}
-function paintStatus(s,closing=false){if(stopped&&!closing)return;state=s;$('engine-dot').classList.toggle('ready',!!s.engine_ready);$('engine-label').textContent=s.engine_ready?'原版引擎就绪':'引擎启动中';$('footer-state').textContent=s.stage||'';$('version-label').textContent=s.version||'—';$('login-state').textContent=s.stage||'';$('login-badge').textContent=s.logged_in?'已登录':'未登录';$('login-qr').classList.toggle('hidden',!!s.logged_in);$('login-done').classList.toggle('hidden',!s.logged_in);$('logged-user').textContent=s.user||'';$('event-log').textContent=(s.events||[]).join('\n')||'等待原版引擎初始化…';paintDAV(s.webdav||{});paintWebLogin();paintMobileLogin();paintTransfers(s.webdav||{});paintConsoleStatus(s);paintQuarkStatus(s);if(!stopped)pollRunLog(s.run_log||{});
+function paintStatus(s,closing=false){if(!closing&&(stopped||s.webdav?.generation<davGeneration))return;state=s;$('engine-dot').classList.toggle('ready',!!s.engine_ready);$('engine-label').textContent=s.engine_ready?'原版引擎就绪':'引擎启动中';$('footer-state').textContent=s.stage||'';$('version-label').textContent=s.version||'—';$('login-state').textContent=s.stage||'';$('login-badge').textContent=s.logged_in?'已登录':'未登录';$('login-qr').classList.toggle('hidden',!!s.logged_in);$('login-done').classList.toggle('hidden',!s.logged_in);$('logged-user').textContent=s.user||'';$('event-log').textContent=(s.events||[]).join('\n')||'等待原版引擎初始化…';paintDAV(s.webdav||{});paintWebLogin();paintMobileLogin();paintTransfers(s.webdav||{});paintConsoleStatus(s);paintQuarkStatus(s);if(!stopped)pollRunLog(s.run_log||{});
  const a=$('account'),old=a.value,next=s.accounts||[];if(a.options.length!==next.length||Array.from(a.options).some((o,i)=>!next[i]||next[i].key!==o.value)){a.replaceChildren();if(!next.length){a.add(new Option(s.logged_in?'未发现已绑定的移动/联通云盘':'登录后选择',''))}else{next.forEach(x=>a.add(new Option(x.name,x.key)));if(next.some(x=>x.key===old))a.value=old;accountChanged()}}
  paintEngineFailure(s);
  controls();if($('login-drawer').open&&activeLogin==='netease'&&s.engine_ready&&!s.logged_in&&!qrTried&&!qrLoading)refreshQR();
@@ -202,12 +202,56 @@ function paintDAVConfigError(d){$('dav-config-error').classList.toggle('hidden',
 async function recoverDAVConfig(reset){if(reset&&!confirm('将原 webdav.json 保留为恢复备份，并重新设置 WebDAV？账号资料不会删除。'))return;try{const result=await api('webdav/config/'+(reset?'reset':'reload'),{confirm:reset});davFormReady=false;davAccountKeys='';paintDAV(result.status);notice(result.backup?'原配置已保留为 '+result.backup+'，请重新设置 WebDAV。':'配置已重新读取。','success')}catch(e){notice(e.message);await status()}}
 $('dav-config-reload').onclick=()=>recoverDAVConfig(false);
 $('dav-config-reset').onclick=()=>recoverDAVConfig(true);
-function paintDAV(d){
- if(d.generated_password&&!$('dav-pass').value){$('dav-pass').value=d.generated_password;$('dav-pass-hint').textContent='已自动生成 WebDAV 密码，可显示或复制到客户端。';}
-state.webdav=d;paintDAVConfigError(d);paintDAVWriteWarnings(d);if(!davFormReady){$('dav-listen').value=d.listen||'127.0.0.1';$('dav-port').value=d.port||50146;$('dav-user').value=d.username||'cloudprobe';$('dav-max').value=d.max_upload_mib||10240;$('dav-concurrency').value=d.upload_concurrency||4;$('dav-mode').value=d.upload_mode||'auto';davFormReady=true}
+// A user-defined password is available only in the tab that submitted it.
+// A restart from a different tab must never leave the previous value copyable.
+let davGeneration=-1, davPassword='';
+function paintDAVConnection(d, submitted) {
+ const changed=stopped||!davFormReady||davGeneration!==d.generation;
+ if(!changed&&submitted===undefined)return;
+ davFormReady=true;davGeneration=d.generation;
+ $('dav-listen').value=d.listen||'127.0.0.1';
+ $('dav-port').value=d.port||50146;
+ $('dav-user').value=d.username||'cloudprobe';
+ $('dav-max').value=d.max_upload_mib||10240;
+ $('dav-concurrency').value=d.upload_concurrency||4;
+ $('dav-mode').value=d.upload_mode||'auto';
+ davPassword=stopped?'':d.generated_password||submitted||'';
+ const input=$('dav-pass');
+ input.type='password';input.value=davPassword;
+ $('dav-show').textContent='显示密码';
+ $('dav-pass-hint').textContent=d.generated_password?'自动生成的 WebDAV 密码已在本机保护保存。':
+   davPassword?'此密码仅保留在当前页面，请及时保存。':
+   d.has_password?'密码已设置，留空可沿用。忘记密码时可停止服务后重新设置。':'首次留空自动生成，也可填写 12 至 512 字节的密码。';
+}
+function paintDAVAddresses(d) {
+ const host=$('dav-addresses');
+ if(!d.running){
+   host.textContent=d.last_error?'启动失败：'+d.last_error:'服务已停止。填写设置并启动后，将显示连接地址。';
+   delete host.dataset.generation;
+   return;
+ }
+ // Preserve keyboard focus across status polls.
+ const key=String(d.generation)+'/'+Boolean(davPassword);
+ if(host.dataset.generation===key)return;
+ host.dataset.generation=key;host.replaceChildren();
+ function row(label,value,copy,action){
+   const line=document.createElement('div'),text=document.createElement('span'),button=document.createElement('button');
+   text.textContent=label+' '+value;button.textContent=copy;button.className='small';
+   button.onclick=action;button.disabled=!action;line.append(text,button);host.append(line);
+ }
+ for(const u of d.urls||[])row('地址',u,'复制地址',()=>copyDAV(u));
+ row('用户名',d.username,'复制用户名',()=>copyDAV(d.username));
+ row('WebDAV 密码',davPassword?'••••••••':'已设置，当前页面无法读取','复制当前密码',davPassword?()=>copyDAV(davPassword):null);
+ const tip=document.createElement('p');
+ tip.textContent='在 CD2 添加 WebDAV 时，请分别填写以上地址、用户名和 WebDAV 密码。认证失败时请查看 WebDAV 请求记录。';
+ host.append(tip);
+}
+function paintDAV(d, submitted){
+ paintDAVConnection(d,submitted);
+ state.webdav=d;paintDAVConfigError(d);paintDAVWriteWarnings(d);
  $('dav-state').textContent=d.running?'运行中':'未启动';$('dav-state').style.color=d.running?'#21865a':'';$('dav-active').textContent=d.active||0;$('dav-count').textContent=(d.mounts||[]).length;
  const accounts=state.accounts||[],keys=accounts.map(a=>a.key).join('|')+JSON.stringify(d.saved_mounts||[]);if(keys!==davAccountKeys){davAccountKeys=keys;davRows=[];const body=$('dav-mounts');body.replaceChildren();const counts={};accounts.forEach(a=>{const saved=(d.saved_mounts||[]).find(m=>m.account===a.key);counts[a.provider]=(counts[a.provider]||0)+1;const row=body.insertRow(),enabled=document.createElement('input'),alias=document.createElement('input'),root=document.createElement('input'),permission=document.createElement('select'),storage=document.createElement('select');enabled.type='checkbox';enabled.checked=!!saved;enabled.setAttribute('aria-label','启用 '+a.name);alias.value=saved?saved.alias:(a.provider==='quark'?'夸克网盘-':a.provider==='wopan'?'联通云盘-':'移动云盘-')+counts[a.provider];alias.setAttribute('aria-label','挂载文件夹名');root.value=saved?saved.root:a.root;root.setAttribute('aria-label','挂载根目录 ID');permission.add(new Option('读写','write'));permission.add(new Option('只读','read'));if(saved)permission.value=saved.writable?'write':'read';permission.setAttribute('aria-label','挂载权限');storage.add(new Option('跟随全局',''));storage.add(new Option('正文纯内存 · 保存续传状态','memory'));storage.add(new Option('内存优先','auto'));storage.add(new Option('磁盘兼容','disk'));storage.value=saved?(saved.upload_storage_mode||''):(a.provider==='quark'?'auto':'');storage.setAttribute('aria-label','挂载上传缓存 · '+a.name);row.insertCell().append(enabled);row.insertCell().textContent=a.name;row.insertCell().append(alias);row.insertCell().append(root);row.insertCell().append(permission);row.insertCell().append(storage);davRows.push({account:a.key,enabled,alias,root,permission,storage})});if(!accounts.length){const cell=body.insertRow().insertCell();cell.colSpan=6;cell.className='empty';cell.textContent='登录后显示可用的云盘账号。'}}
- const addresses=$('dav-addresses');addresses.replaceChildren();if(d.running){(d.urls||[]).forEach(u=>{const line=document.createElement('div'),text=document.createElement('span'),copy=document.createElement('button');text.textContent=u+' ';copy.textContent='复制地址';copy.className='small';copy.onclick=()=>copyDAV(u);line.append(text,copy);addresses.append(line)});const p=document.createElement('div');p.textContent='用户名：'+d.username+' · 密码在基础设置中管理。客户端填写 /dav/ 可看到挂载文件夹。';addresses.append(p)}else{addresses.textContent=d.last_error?'启动失败：'+d.last_error:'服务已停止。填写设置并启动后，将显示连接地址。'}
+ paintDAVAddresses(d);
  $('dav-log').textContent=(d.activity||[]).slice(-60).reverse().map(x=>x.time+'  '+x.method+'  '+x.status+'  '+x.path+'  '+x.duration_ms+' ms  #'+(x.request_id||'')+(x.method==='PUT'?'\n  客户端接收 '+logBytes(x.received_bytes)+' · 云端发送 '+logBytes(x.sent_bytes)+' · 已确认 '+logBytes(x.confirmed_bytes):'')+(x.error?'\n  '+x.error:'')).join('\n')||'尚无 WebDAV 请求。';if(d.mounts&&d.mounts.length)$('dav-capabilities').textContent=d.mounts.map(m=>m.alias+'：'+m.write_status).join('；')+'。跨挂载复制/移动暂不支持。';davControls()}
 function davControls(){const running=!!(state.webdav&&state.webdav.running);$('dav-start').disabled=!!(state.webdav&&state.webdav.config_error)||busy||running;$('dav-gen-pass').disabled=busy||running;$('dav-stop').disabled=busy||!running;for(const id of ['dav-listen','dav-port','dav-user','dav-pass','dav-max','dav-concurrency','dav-mode'])$(id).disabled=busy||running;for(const row of davRows)for(const key of ['enabled','alias','root','permission','storage'])row[key].disabled=busy||running;
  const reason=state.webdav&&state.webdav.config_error?'请先恢复损坏或无法读取的 WebDAV 配置。':running?'服务运行中，停止后可修改设置。':busy?'正在处理操作，请稍候。':!state.has_accounts?'没有网盘时也可启动，WebDAV 根目录将显示为空。':'设置就绪后启动服务，账号与传输配置会一并保存。';
@@ -235,8 +279,22 @@ $('wopan-web-open').onclick=()=>webLoginAction('start');$('wopan-web-stop').oncl
 async function copyDAV(text){try{await navigator.clipboard.writeText(text);notice('已复制。','success')}catch{notice('复制失败，请手动选择并复制。')}}
 $('dav-gen-pass').onclick=()=>{const values=crypto.getRandomValues(new Uint8Array(16));$('dav-pass').value=Array.from(values,b=>b.toString(16).padStart(2,'0')).join('');$('dav-pass-hint').textContent='已生成新密码，点击“启动 WebDAV”后生效；请复制到第三方软件。'};
 $('dav-show').onclick=()=>{const input=$('dav-pass');input.type=input.type==='password'?'text':'password';$('dav-show').textContent=input.type==='password'?'显示密码':'隐藏密码'};
-$('dav-copy-pass').onclick=()=>{$('dav-pass').value?copyDAV($('dav-pass').value):notice('当前密码未在页面保留。如已设置，可停止服务后填写新密码。')};
-$('dav-start').onclick=async()=>{busy=true;controls();notice('正在启动 WebDAV 服务…','');try{const d=await api('webdav/start',{listen:$('dav-listen').value,port:Number($('dav-port').value),username:$('dav-user').value,password:$('dav-pass').value===((state.webdav||{}).generated_password||'')?'':$('dav-pass').value,max_upload_mib:Number($('dav-max').value),upload_concurrency:Number($('dav-concurrency').value),upload_mode:$('dav-mode').value,...transferPayload(),mounts:davRows.filter(r=>r.enabled.checked).map(r=>({account:r.account,alias:r.alias.value.trim(),root:r.root.value.trim(),writable:r.permission.value==='write',upload_storage_mode:r.storage.value,openlist:openListPayload(r.account)}))});if(d.generated_password){$('dav-pass').value=d.generated_password;$('dav-pass-hint').textContent='已自动生成密码，请复制到第三方软件。自动生成的密码已在本机保护保存。'}paintDAV(d);notice('WebDAV 已启动，可以使用连接地址访问。','success');await status()}catch(e){notice(e.message)}finally{busy=false;controls()}};
+$('dav-copy-pass').onclick=()=>{const password=state.webdav?.running?davPassword:$('dav-pass').value;password?copyDAV(password):notice('当前密码未在页面保留。如已设置，可停止服务后填写新密码。')};
+$('dav-start').onclick=async()=>{
+ busy=true;controls();notice('正在启动 WebDAV 服务…','');
+ try{
+   const value=$('dav-pass').value;
+   const password=value===(state.webdav?.generated_password||'')?'':value;
+   const d=await api('webdav/start',{
+     listen:$('dav-listen').value,port:Number($('dav-port').value),username:$('dav-user').value,password,
+     max_upload_mib:Number($('dav-max').value),upload_concurrency:Number($('dav-concurrency').value),
+     upload_mode:$('dav-mode').value,...transferPayload(),
+     mounts:davRows.filter(r=>r.enabled.checked).map(r=>({account:r.account,alias:r.alias.value.trim(),root:r.root.value.trim(),
+       writable:r.permission.value==='write',upload_storage_mode:r.storage.value,openlist:openListPayload(r.account)}))
+   });
+   paintDAV(d,password);notice('WebDAV 已启动，可以使用连接地址访问。','success');await status();
+ }catch(e){notice(e.message)}finally{busy=false;controls()}
+};
 $('dav-stop').onclick=async()=>{busy=true;controls();try{paintDAV(await api('webdav/stop'));notice('WebDAV 已停止。','success');await status()}catch(e){notice(e.message)}finally{busy=false;controls()}};
 setInterval(status,4000);setInterval(poll,2200);setInterval(()=>{if(qrLoaded&&!state.logged_in&&!state.engine_error){const remain=Math.max(0,(state.qr_expires||0)-Math.floor(Date.now()/1000));$('qr-expiry').textContent=remain?'二维码剩余约 '+remain+' 秒；请在手机上确认登录。':'二维码可能已到期，请刷新。'}},1000);status();
 

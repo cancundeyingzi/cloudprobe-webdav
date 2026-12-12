@@ -143,6 +143,29 @@ func (c *davDirCache) invalidatePath(name string) {
 	c.invalidate(parts[0])
 }
 
+// The provider can acknowledge a directory deletion before its parent listing
+// changes. Probe without caching, then let RemoveAll invalidate even concurrent
+// pre-delete reads. A new object under the same name must be visible at once.
+func (f *davFS) waitForDirectoryRemoval(ctx context.Context, n davNode) {
+	check, cancel := context.WithTimeout(directoryLogContext(ctx), 2*time.Second)
+	defer cancel()
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 && davWait(check, time.Duration(attempt)*100*time.Millisecond) != nil {
+			return
+		}
+		entries, err := listWithNativeIdentity(check, n.mount.drive, n.parent)
+		if err != nil {
+			return // The mutation succeeded. Never replay DELETE on a listing failure.
+		}
+		if !slices.ContainsFunc(entries, func(e davEntry) bool {
+			return e.ID == n.entry.ID && e.Name == n.entry.Name && e.Directory
+		}) {
+			return
+		}
+	}
+	logDAV(ctx, runLogEntry{Operation: "删除目录核验", Source: "云盘目录接口", Result: "等待同步", Detail: "云端已确认删除，目录列表仍含原对象，请稍后刷新"})
+}
+
 func (f *davFS) listing(ctx context.Context, m *davMount, dir string) ([]davEntry, error) {
 	ctx = overwriteChannelContext(ctx, m)
 	// Shared cache keys do not distinguish the APIs behind a mount root.

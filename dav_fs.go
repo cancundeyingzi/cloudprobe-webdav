@@ -34,6 +34,8 @@ type davMount struct {
 	writeWarning      *davWriteWarning
 }
 type davFS struct {
+	pendingPUT   sync.Map // checkpoint key -> uploadClaim, no credentials or session data
+	locks        webdav.LockSystem
 	mountMu      sync.RWMutex
 	mounts       []*davMount
 	spool        string
@@ -107,6 +109,18 @@ func davState(ctx context.Context) *davRequestState {
 func (s *davRequestState) uploadFailed() bool {
 	return s != nil && (s.aborted || s.err != nil ||
 		(s.method == "PUT" && s.expectedSize >= 0 && s.bodyBytes != s.expectedSize))
+}
+
+func (s *davRequestState) uploadSize() int64 {
+	if s != nil {
+		switch s.method {
+		case "PUT":
+			return s.expectedSize
+		case "COPY":
+			return s.copySize
+		}
+	}
+	return -1
 }
 
 func davCloudError(ctx context.Context, e error) error {
@@ -318,11 +332,18 @@ func (f *davFS) RemoveAll(ctx context.Context, name string) error {
 			if s.overwrite != nil {
 				return davLocalError(ctx, http.StatusConflict, "覆盖期间目标已被其他对象占用")
 			}
+			// COPY opens its source before backing up the destination.
+			if err := checkWopanUploadSize(ctx, n.mount.drive, s.uploadSize()); err != nil {
+				return err
+			}
 			return f.backUpOverwrite(ctx, s, n)
 		}
 		return davLocalError(ctx, http.StatusConflict, "复制期间子路径已被其他对象占用")
 	}
 	e = n.mount.drive.Remove(ctx, n.entry)
+	if e == nil && n.entry.Directory && n.mount.Provider == "wopan" {
+		f.waitForDirectoryRemoval(ctx, n)
+	}
 	f.invalidate(n.mount)
 	return davCloudError(ctx, e)
 }
@@ -444,7 +465,8 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 			return nil, davLocalError(ctx, http.StatusConflict, "复制目标的父目录已变化")
 		}
 		n, e := f.lookup(ctx, name)
-		if state := davState(ctx); e == nil && state != nil && state.method == "COPY" {
+		state := davState(ctx)
+		if e == nil && state != nil && state.method == "COPY" {
 			return nil, davLocalError(ctx, http.StatusConflict, "复制目标出现其他对象，已停止覆盖")
 		}
 		if e == nil && n.entry.Directory {
@@ -464,13 +486,17 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 			entry := n.entry
 			old = &entry
 		}
+		expected := state.uploadSize()
+		if err := checkWopanUploadSize(ctx, p.mount.drive, expected); err != nil {
+			return nil, err
+		}
 		mode := f.uploadStorage(p.mount)
 		if f.transfers != nil && (mode == "memory" || mode == "auto") {
-			if state := davState(ctx); state != nil && state.method == "PUT" {
-				if mode == "auto" && state.expectedSize < 0 {
+			if state != nil && state.method == "PUT" {
+				if mode == "auto" && expected < 0 {
 					logDAV(ctx, runLogEntry{Operation: "上传缓存选择", Source: "本机", Result: "磁盘兼容", Detail: "内存优先：客户端未声明总长度，使用已选择的磁盘兼容方案"})
 				} else {
-					file, err := f.openMemoryFile(ctx, name, p, base, old, state.expectedSize)
+					file, err := f.openMemoryFile(ctx, name, p, base, old, expected)
 					if err == nil {
 						return file, nil
 					}
@@ -487,15 +513,6 @@ func (f *davFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fil
 		}
 		if e = os.MkdirAll(f.spool, 0700); e != nil {
 			return nil, davSpoolError(ctx, e)
-		}
-		expected := int64(-1)
-		if state := davState(ctx); state != nil {
-			switch state.method {
-			case "PUT":
-				expected = state.expectedSize
-			case "COPY":
-				expected = state.copySize
-			}
 		}
 		if expected > f.maxUpload {
 			return nil, davLocalError(ctx, http.StatusRequestEntityTooLarge, "文件超过配置的上传上限")
@@ -559,6 +576,7 @@ type davFile struct {
 	releaseCheckpoint       func()
 	original                *davEntry
 	committed               *davEntry
+	cleanupPending          bool
 }
 
 func (d *davFile) openCopyReader() {
@@ -723,7 +741,7 @@ func (d *davFile) Close() (err error) {
 				err = errors.Join(err, cleanupErr)
 			}
 		}
-		if committed && cp != nil {
+		if committed && cp != nil && !d.cleanupPending {
 			if cleanup := cp.complete(); cleanup != nil {
 				logDAV(d.ctx, runLogEntry{Operation: "清理续传记录", Source: "本机", Result: "待清理", Error: cleanup.Error()})
 			}
@@ -739,6 +757,10 @@ func (d *davFile) Close() (err error) {
 	}
 	if s != nil && s.method == "COPY" && s.copySize >= 0 && fiSize(d.tmp) != s.copySize {
 		return davCloudError(d.ctx, errors.New("复制正文长度与源文件不符，未提交云端目标"))
+	}
+	// A chunked PUT without a size hint is known to be empty only at EOF.
+	if err := checkWopanUploadSize(d.ctx, d.node.mount.drive, d.spoolBytes); err != nil {
+		return err
 	}
 	flush := logPhase(d.ctx, "暂存落盘", "本机磁盘", "Sync 暂存文件")
 	if e := d.tmp.Sync(); e != nil {
@@ -803,21 +825,19 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 	commit := logPhase(d.ctx, "提交上传", "云盘写入接口", "备份旧文件、改名并核验后清理备份")
 	defer func() { commit(err) }()
 	if old != nil {
-		backupName = "CloudProbe-backup-" + randomKey()[:12] + path.Ext(old.Name)
 		if cp := checkpointFrom(d.ctx); cp != nil {
-			cp.mu.Lock()
-			cp.data.Backup = backupName
-			e = cp.saveLocked()
-			cp.mu.Unlock()
-			if e != nil {
-				return e
-			}
+			defer func() {
+				if err != nil || d.cleanupPending {
+					f.trackUpload(&cp.data)
+				}
+			}()
 		}
-		if e = m.drive.Move(d.ctx, *old, "", backupName); e != nil {
-			if checkErr := d.confirmBackupRename(*old, backupName); checkErr != nil {
-				return davCloudError(d.ctx, fmt.Errorf("原文件备份响应失败；保留现有名称和内容以待核对：%v；%w", checkErr, e))
-			}
+		var release func()
+		backupName, release, e = d.backUpUpload(*old)
+		if e != nil {
+			return e
 		}
+		defer release()
 	}
 	overwrite := overwriteCopyAt(d.ctx, d.name)
 	if overwrite != nil {
@@ -855,9 +875,7 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 		}
 	}
 	if old != nil {
-		if e = d.cleanUploadBackup(backupName, old); e != nil {
-			return davCloudError(d.ctx, fmt.Errorf("新内容已提交，但清理旧内容备份 %s 失败：%w", backupName, e))
-		}
+		return d.finishUploadBackup(backupName, old)
 	}
 	f.invalidate(m)
 	return nil
