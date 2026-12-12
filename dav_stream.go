@@ -77,6 +77,11 @@ func (f *davFS) openMemoryFile(ctx context.Context, name string, parent davNode,
 		return nil, err
 	}
 	part, workers := plan.partSize, plan.workers
+	if cp != nil && part > 0 {
+		if err := validateCheckpointLayout(size, part); err != nil {
+			return nil, err
+		}
+	}
 	if part <= 0 || part > 256<<20 || f.transfers.memory.reservation(part) > int64(o.UploadMemoryMiB)<<20 {
 		if cp != nil && cp.hasProgress() {
 			return nil, &davStatusError{Code: 409, Message: "旧续传分片超过当前内存预算，请恢复预算或明确放弃旧任务后重传"}
@@ -89,6 +94,7 @@ func (f *davFS) openMemoryFile(ctx context.Context, name string, parent davNode,
 	window := min(int64(o.UploadMemoryMiB)<<20, part*int64(workers)+(int64(o.UploadPrefetchMiB)<<20))
 	window = max(f.transfers.memory.reservation(part), window)
 	source := newMemoryUploadSource(ctx, size, part, window, f.transfers.memory, f.transfers.recovery)
+	source.stallTimeout = time.Duration(o.UploadStallSeconds) * time.Second
 	if plan.hashes {
 		source.enableHashes()
 	}
@@ -97,7 +103,7 @@ func (f *davFS) openMemoryFile(ctx context.Context, name string, parent davNode,
 		release()
 	}
 	if cp != nil {
-		cp.activate(func() { source.Abort(errors.New("上传续传任务已暂停")) })
+		cp.activate(func() { source.Abort(&davStatusError{Code: http.StatusLocked, Message: "上传续传任务已暂停"}) })
 	}
 	logDAV(ctx, runLogEntry{Operation: "内存流水上传", Source: "WebDAV → 云盘", Result: "开始", Bytes: size, Detail: fmt.Sprintf("文件正文仅驻内存；单文件窗口 %d B；全局预算 %d B；分片 %d B；预读目标 %d MiB；临时名称 %s", window, int64(o.TotalUploadMemoryMiB)<<20, part, o.UploadPrefetchMiB, stageName)})
 	go func() {
@@ -146,6 +152,11 @@ func (d *davFile) closeMemory() (err error) {
 	}
 	result := <-d.uploadDone // Cancel and join every HTTP reader before releasing RAM.
 	source.Close()
+	if cp := checkpointFrom(d.ctx); cp != nil && (inputErr != nil || result.err != nil) {
+		if err := cp.discardEmptyCandidate(); err != nil {
+			logDAV(d.ctx, runLogEntry{Operation: "空续传记录清理", Source: "本机", Result: "待清理", Error: err.Error()})
+		}
+	}
 	d.fs.invalidate(d.node.mount)
 	entry := runLogEntry{Operation: "内存流水上传", Source: "WebDAV → 云盘", Result: "已接收并上传", Bytes: source.Received(), DurationMs: time.Since(d.spoolStarted).Milliseconds(), Detail: "正文未创建磁盘暂存文件；已确认分片立即释放，未确认分片保留重试；全部后台读取已结束"}
 	defer func() {
@@ -160,7 +171,7 @@ func (d *davFile) closeMemory() (err error) {
 		return state.err
 	}
 	if result.err != nil {
-		return davCloudError(d.ctx, result.err)
+		return davCloudError(d.ctx, source.failure(result.err))
 	}
 	if inputErr != nil {
 		return inputErr
@@ -177,7 +188,7 @@ func (d *wopanDAVDrive) UploadStream(ctx context.Context, parent, name string, s
 	if err != nil {
 		return davEntry{}, err
 	}
-	return d.verifyUploaded(ctx, parent, name, size, fid)
+	return d.verifyUploaded(ctx, parent, name, size, fid, source)
 }
 func (b *backupDAVDrive) UploadStream(ctx context.Context, parent, name string, size int64, source *memoryUploadSource) (davEntry, error) {
 	d, ok := b.primary.(streamingDAVDrive)

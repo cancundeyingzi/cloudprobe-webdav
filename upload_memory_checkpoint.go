@@ -44,7 +44,7 @@ func prepareCheckpointPart(ctx context.Context, source io.ReaderAt, index, off, 
 				return "", false, errors.New("已完成内存任务缺少分片校验，拒绝复用")
 			}
 			cp.data.Hashes[index] = digest
-			if err := cp.saveLocked(); err != nil {
+			if err := cp.savePartLocked(index, true); err != nil {
 				delete(cp.data.Hashes, index)
 				return "", false, err
 			}

@@ -29,6 +29,7 @@ type transferOptions struct {
 	UploadLowSpeedMB      float64 `json:"upload_low_speed_mb"`
 	UploadLowSeconds      int     `json:"upload_low_seconds"`
 	UploadRecoveryTries   int     `json:"upload_recovery_tries"`
+	UploadStallSeconds    int     `json:"upload_stall_seconds"`
 }
 
 func (o transferOptions) defaults() transferOptions {
@@ -88,9 +89,15 @@ func (o transferOptions) defaults() transferOptions {
 	if o.UploadRecoveryTries == 0 {
 		o.UploadRecoveryTries = 3
 	}
+	if o.UploadStallSeconds == 0 {
+		o.UploadStallSeconds = 90
+	}
 	return o
 }
 func (o transferOptions) validate() error {
+	if o.UploadStallSeconds < 1 || o.UploadStallSeconds > 86400 {
+		return errors.New("内存上传重试无确认超时需为 1—86400 秒")
+	}
 	if o.UploadSpoolMiB < 0 || o.UploadSpoolMiB > 4194304 || o.UploadSpoolMinFreeMiB < 1 || o.UploadSpoolMinFreeMiB > 1048576 {
 		return errors.New("磁盘暂存上限需为 0—4194304 MiB，最低剩余空间需为 1—1048576 MiB")
 	}

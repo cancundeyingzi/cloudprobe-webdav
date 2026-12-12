@@ -126,6 +126,10 @@ func (d *davFile) verifyCommitParent(ctx context.Context) error {
 func (d *davFile) commitListing() ([]davEntry, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), 10*time.Second)
 	defer cancel()
+	return d.commitListingContext(ctx)
+}
+
+func (d *davFile) commitListingContext(ctx context.Context) ([]davEntry, error) {
 	if err := d.verifyCommitParent(ctx); err != nil {
 		return nil, err
 	}
@@ -142,7 +146,7 @@ func (d *davFile) finishUploadBackup(name string, original *davEntry) error {
 		return nil
 	}
 	cp := checkpointFrom(d.ctx)
-	if cp == nil || !cp.data.committedBackup() || errors.Is(err, errUploadTargetChanged) {
+	if cp == nil || !cp.data.committedBackup() || errors.Is(err, errUploadTargetChanged) || errors.Is(err, errUploadConflict) {
 		return davCloudError(d.ctx, fmt.Errorf("新内容已提交，但清理旧内容备份 %s 失败：%w", name, err))
 	}
 	d.cleanupPending = true
@@ -150,32 +154,127 @@ func (d *davFile) finishUploadBackup(name string, original *davEntry) error {
 	return nil
 }
 
+// This also covers a definite refusal after dispatch. An absent listing
+// must not retire a checkpoint for a deletion we know did not happen.
+func (c *uploadCheckpoint) revokeBackupDelete() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.data.BackupDeleteStarted = false
+	if err := c.saveLocked(); err != nil {
+		return errors.Join(errUploadConflict, errors.New("未能持久化撤销旧备份删除意图"), err)
+	}
+	return nil
+}
+
 // After a restart, use the saved IDs only as evidence. Delete the freshly
 // observed backup, with its current name and parent proof, on the native drive.
 func (d *davFile) cleanUploadBackup(name string, original *davEntry) error {
-	if original == nil || d.committed == nil || sameCloudObject(*original, *d.committed) || name == d.node.entry.Name || safeFilename(name) != nil {
-		return errors.New("旧备份与已提交目标的身份无法区分，保留现场")
+	if original == nil || d.committed == nil || original.ID == d.committed.ID || original.Directory || d.committed.Directory || name == d.node.entry.Name || safeFilename(name) != nil {
+		return errors.Join(errUploadConflict, errors.New("旧备份与已提交目标的身份无法区分，保留现场"))
 	}
-	drive := d.node.mount.drive
-	if err := d.verifyCommitParent(d.ctx); err != nil {
-		return err
-	}
-	entries, err := listWithNativeIdentity(directoryLogContext(d.ctx), drive, d.node.parent)
+	c := checkpointFrom(d.ctx)
+	// Only receipt-backed Wopan commits have the durable delete intent used
+	// to recover a lost reply. Other providers keep their native semantics.
+	tracked := c != nil && c.data.committedBackup()
+	backup, err := d.verifiedBackup(name, *original, tracked)
 	if err != nil {
 		return err
 	}
-	target, err := uniqueNamedEntry(entries, d.node.entry.Name)
-	if err != nil || target == nil || !sameCheckpointObject(*target, *d.committed) {
-		return errors.Join(errUploadTargetChanged, err)
+	if backup == nil {
+		if tracked && !c.data.BackupDeleteStarted {
+			return errors.Join(errUploadConflict, errors.New("删除前未找到原备份，保留记录等待核验"))
+		}
+		return nil
 	}
-	backup, err := uniqueNamedEntry(entries, name)
-	if err != nil || backup == nil {
-		return err // An absent backup may have already been cleaned.
+	if tracked && !c.data.BackupDeleteStarted {
+		c.mu.Lock()
+		if c.data.BackupETag == "" {
+			c.data.BackupETag, _ = (davInfo{*backup}).ETag(d.ctx)
+		}
+		c.data.BackupDeleteStarted = true
+		err = c.saveLocked()
+		if err != nil {
+			// Before dispatch there is still no proof of a delete. A failed
+			// manifest write must not make an absent backup look settled.
+			c.data.BackupDeleteStarted = false
+		}
+		c.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		// A durable write can take time. Reconfirm the same pinned object.
+		current, e := d.verifiedBackup(name, *original, true)
+		if e != nil {
+			return errors.Join(e, c.revokeBackupDelete())
+		}
+		if current == nil || !sameCheckpointObject(*backup, *current) {
+			return errors.Join(errUploadConflict, errors.New("删除前原备份发生变化"), c.revokeBackupDelete())
+		}
+		if e := d.ctx.Err(); e != nil {
+			return errors.Join(e, c.revokeBackupDelete())
+		}
+		backup = current
 	}
-	if !checkpointFrom(d.ctx).matchesBackup(d.node.mount.Provider, *original, *backup) {
-		return errors.New("旧备份的身份或版本发生变化，保留备份")
+	err = removeWithNativeIdentity(d.ctx, d.node.mount.drive, *backup)
+	if !tracked {
+		return err
 	}
-	return removeWithNativeIdentity(d.ctx, drive, *backup)
+	if channelMayRetry(err) {
+		if e := c.revokeBackupDelete(); e != nil {
+			return errors.Join(err, e)
+		}
+	}
+	// Do not consider a single stale listing authoritative after dispatch.
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			if waitErr := davWait(d.ctx, 100*time.Millisecond); waitErr != nil {
+				return waitErr
+			}
+		}
+		current, checkErr := d.verifiedBackup(name, *original, false)
+		if checkErr != nil {
+			return errors.Join(err, checkErr)
+		}
+		if current != nil {
+			return errors.Join(err, errors.New("旧备份尚未确认删除"))
+		}
+	}
+	if !c.data.BackupDeleteStarted {
+		return errors.Join(errUploadConflict, errors.New("删除被拒绝且备份未列出，保留记录等待核验"), err)
+	}
+	return nil
+}
+
+func (d *davFile) verifiedBackup(name string, original davEntry, recheckMissing bool) (*davEntry, error) {
+	for attempt := 0; ; attempt++ {
+		if err := d.verifyCommitParent(d.ctx); err != nil {
+			return nil, err
+		}
+		entries, err := listWithNativeIdentity(directoryLogContext(d.ctx), d.node.mount.drive, d.node.parent)
+		if err != nil {
+			return nil, err
+		}
+		target, err := uniqueNamedEntry(entries, d.node.entry.Name)
+		if err != nil || target == nil || !sameCheckpointObject(*target, *d.committed) {
+			return nil, errors.Join(errUploadTargetChanged, err)
+		}
+		backup, err := uniqueNamedEntry(entries, name)
+		if err != nil {
+			return nil, errors.Join(errUploadConflict, err)
+		}
+		if backup != nil {
+			if !checkpointFrom(d.ctx).matchesBackup(d.node.mount.Provider, original, *backup) {
+				return nil, errors.Join(errUploadConflict, errors.New("旧备份的身份或版本发生变化，保留备份"))
+			}
+			return backup, nil
+		}
+		if !recheckMissing || attempt >= 2 {
+			return nil, nil
+		}
+		if err := davWait(d.ctx, time.Duration(attempt+1)*100*time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
 }
 
 // Only the application's generated backup name may be replaced after a
@@ -205,6 +304,7 @@ func (d *davFile) backUpUpload(old davEntry) (string, func(), error) {
 		if cp := checkpointFrom(d.ctx); cp != nil {
 			cp.mu.Lock()
 			cp.data.Backup, cp.data.BackupETag, cp.data.MountRoot = name, "", m.Root
+			cp.data.BackupDeleteStarted = false
 			err := cp.saveLocked()
 			cp.mu.Unlock()
 			if err != nil {
@@ -273,39 +373,65 @@ func (d *davFile) confirmBackupRename(old davEntry, name string) error {
 // rollback is allowed only after confirming both target absence and the original
 // staged/backup objects, never merely because an RPC returned an error.
 func (d *davFile) reconcileCommit(created davEntry, size int64, old *davEntry, backupName string, moveErr error) (bool, error) {
-	entries, err := d.commitListing()
-	if err != nil {
-		return false, fmt.Errorf("提交响应失败且无法核验目录；保留临时文件及备份 %s：%v；%w", backupName, err, moveErr)
-	}
-	target, err := uniqueNamedEntry(entries, d.node.entry.Name)
-	if err != nil {
-		return false, fmt.Errorf("提交结果不唯一；备份 %s 保留：%w", backupName, err)
-	}
-	if target != nil {
-		if !target.Directory && target.Size == size && sameCloudObject(*target, created) {
-			logDAV(d.ctx, runLogEntry{Operation: "提交结果核对", Source: "云盘目录接口", Result: "已确认", Detail: "改名响应丢失，但目标 ID、版本和大小已确认；继续原提交流程"})
-			return true, nil
-		}
-		return false, fmt.Errorf("提交后目标已被占用或版本不符；备份 %s 保留：%w", backupName, moveErr)
-	}
-	if old == nil {
-		return false, fmt.Errorf("提交未确认，已保留唯一临时文件：%w", moveErr)
-	}
-	staged, err := uniqueNamedEntry(entries, created.Name)
-	if err != nil {
-		return false, err
-	}
-	backup, err := uniqueNamedEntry(entries, backupName)
-	if err != nil {
-		return false, err
-	}
-	if staged == nil || backup == nil || !sameCheckpointObject(*staged, created) || !checkpointFrom(d.ctx).matchesBackup(d.node.mount.Provider, *old, *backup) {
-		return false, fmt.Errorf("无法确认可安全恢复的临时文件和备份 %s，保留云端状态：%w", backupName, moveErr)
-	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), 10*time.Second)
 	defer cancel()
-	if err = d.node.mount.drive.Move(ctx, *backup, "", old.Name); err != nil {
-		return false, fmt.Errorf("提交失败，恢复响应也未确认；原内容保留于 %s 或原名称，请核对：%v；%w", backupName, err, moveErr)
+	provider := d.node.mount.Provider
+	// A Wopan rename can outlive the reply. Poll the original native parent
+	// within a single budget, never retrying the publication itself.
+	recheck := provider == "wopan" && old != nil && !channelMayRetry(moveErr) && !backupNameRefused(provider, moveErr)
+	var previous *davEntry
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			if err := davWait(ctx, time.Duration(attempt)*100*time.Millisecond); err != nil {
+				return false, errors.Join(moveErr, err)
+			}
+		}
+		entries, err := d.commitListingContext(ctx)
+		if err != nil {
+			return false, fmt.Errorf("提交响应失败且无法核验目录，保留临时文件及备份 %s：%w", backupName, errors.Join(err, moveErr))
+		}
+		target, err := uniqueNamedEntry(entries, d.node.entry.Name)
+		if err != nil {
+			return false, fmt.Errorf("提交结果不唯一，保留备份 %s：%w", backupName, err)
+		}
+		if target != nil {
+			if target.Directory || target.Size != size || !sameCloudObject(*target, created) || recheck && !sameRenamedFile(provider, created, *target) {
+				return false, fmt.Errorf("提交后目标已被占用或版本不符，保留备份 %s：%w", backupName, moveErr)
+			}
+			if recheck {
+				stage, err := uniqueNamedEntry(entries, created.Name)
+				if err != nil || stage != nil {
+					return false, errors.Join(errors.New("目标已出现但暂存状态仍有冲突，保留现场"), moveErr, err)
+				}
+			}
+			logDAV(d.ctx, runLogEntry{Operation: "提交结果核对", Source: "云盘目录接口", Result: "已确认", Detail: "改名响应丢失，但目标 ID、版本和大小已确认，继续原提交流程"})
+			return true, nil
+		}
+		if old == nil {
+			return false, fmt.Errorf("提交未确认，已保留唯一临时文件：%w", moveErr)
+		}
+		staged, err := uniqueNamedEntry(entries, created.Name)
+		if err != nil {
+			return false, err
+		}
+		backup, err := uniqueNamedEntry(entries, backupName)
+		if err != nil {
+			return false, err
+		}
+		if staged == nil || backup == nil || !sameCheckpointObject(*staged, created) ||
+			!checkpointFrom(d.ctx).matchesBackup(provider, *old, *backup) || previous != nil && !sameCheckpointObject(*previous, *backup) {
+			return false, fmt.Errorf("无法确认可安全恢复的临时文件和备份 %s，保留云端状态：%w", backupName, moveErr)
+		}
+		previous = backup
+		if !recheck || attempt >= 2 {
+			break
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, errors.Join(moveErr, err)
+	}
+	if err := d.node.mount.drive.Move(ctx, *previous, "", old.Name); err != nil {
+		return false, fmt.Errorf("提交失败，恢复响应也未确认，原内容保留于 %s 或原名称，请核对：%w", backupName, errors.Join(err, moveErr))
 	}
 	d.fs.invalidate(d.node.mount)
 	return false, fmt.Errorf("临时文件提交失败，原内容已恢复：%w", moveErr)

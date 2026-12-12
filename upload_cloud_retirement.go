@@ -62,7 +62,7 @@ func (c *uploadCheckpoint) archive(ctx context.Context, state string) error {
 	} else if err != nil {
 		return err
 	}
-	b, err := json.Marshal(checkpointHistory{Version: 1, State: state, Data: c.data})
+	b, err := json.Marshal(checkpointHistory{Version: 1, State: state, Data: c.archiveData()})
 	if err != nil {
 		return err
 	}
@@ -235,6 +235,13 @@ func (g *guiApp) retireCheckpointCloud(ctx context.Context, c *uploadCheckpoint)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if c.data.Provider == "wopan" {
+		mapped, err := s.fs.uploadPath(&c.data)
+		if err != nil {
+			return err
+		}
+		c.data.Target = mapped
+	}
 	ctx = context.WithValue(ctx, davRequestKey{}, &davRequestState{})
 	ctx = newRunTrace(ctx, g.runLog, "放弃续传", c.data.Target)
 	release, err := s.reserveCheckpointPaths(ctx, &c.data)

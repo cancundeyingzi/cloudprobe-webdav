@@ -87,6 +87,7 @@ func (i davInfo) ETag(context.Context) (string, error) {
 
 type davRequestKey struct{}
 type davRequestState struct {
+	lockRoots     []string // Exactly the namespaces this request may replace.
 	err           error
 	aborted       bool
 	bodyBytes     int64
@@ -387,8 +388,9 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 		}
 		parent = ""
 	}
+	state := davState(ctx)
 	var overwrite *davOverwrite
-	if state := davState(ctx); state != nil && state.overwrite != nil {
+	if state != nil && state.overwrite != nil {
 		overwrite = state.overwrite
 		r := overwrite.record
 		if overwrite.mount != src.mount || oldClean != state.source || newClean != state.destination ||
@@ -398,13 +400,23 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 		if err := overwrite.prepareMove(ctx); err != nil {
 			return err
 		}
+	} else if state != nil && state.method == "MOVE" && src.mount.Provider == "wopan" && wopanMoveIntermediate(oldClean, newClean) != "" {
+		overwrite, e = f.startWopanRelocation(ctx, src, dst, oldClean, newClean)
+		if e != nil {
+			return e
+		}
+		state.overwrite = overwrite
 	}
 	m := src.mount
 	ctx = scopedDAV(overwriteChannelContext(ctx, m), m, oldName)
-	e = m.drive.Move(ctx, src.entry, parent, base)
+	if overwrite != nil && overwrite.record.intermediatePath() != "" {
+		e = overwrite.moveAcrossFolders(ctx, src.entry, parent, base)
+	} else {
+		e = m.drive.Move(ctx, src.entry, parent, base)
+	}
 	f.invalidate(m)
 	if e != nil {
-		if overwrite != nil && channelMayRetry(e) {
+		if overwrite != nil && overwrite.record.intermediatePath() == "" && channelMayRetry(e) {
 			if err := overwrite.setPhase(overwriteBackedUp); err != nil {
 				e = errors.Join(e, overwrite.error(err))
 			}
@@ -416,9 +428,15 @@ func (f *davFS) Rename(ctx context.Context, oldName, newName string) error {
 				return nil
 			}
 		}
+		if overwrite != nil && overwrite.record.Phase == overwriteMoving && !channelMayRetry(e) && !backupNameRefused(m.Provider, e) {
+			e = errors.Join(e, overwrite.markUncertain())
+		}
 		return davCloudError(ctx, e)
 	}
 	if e = f.verify(ctx, m, dst.entry.ID, base, -1, src.entry); e != nil {
+		if overwrite != nil {
+			return errors.Join(e, overwrite.markUncertain())
+		}
 		return e
 	}
 	return nil
@@ -859,6 +877,9 @@ func (d *davFile) commitUpload(created davEntry, size int64, old *davEntry) (err
 		}
 	}
 	if e = d.confirmCommittedObject(created, size); e != nil {
+		if overwrite != nil {
+			return errors.Join(e, overwrite.markUncertain())
+		}
 		if old != nil {
 			return davCloudError(d.ctx, fmt.Errorf("写入确认失败；旧内容保留于 %s：%w", backupName, e))
 		}

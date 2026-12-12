@@ -137,26 +137,9 @@ func (d *wopanDAVDrive) uploadParts(ctx context.Context, parent, name string, f 
 	if err != nil {
 		return "", &davNotExecuted{err}
 	}
-	fid, err := u.run(ctx, f)
-	if err != nil && ctx.Err() == nil {
-		// A response can be lost after cloud-side assembly. Check the unique
-		// staged name before returning an uncertain outcome; never replay PUT.
-		started := time.Now()
-		entries, checkErr := d.List(directoryLogContext(ctx), parent)
-		for _, it := range entries {
-			if it.Name == name && !it.Directory && it.Size == size {
-				if tr, _ := ctx.Value(runTraceKey{}).(*runTrace); tr != nil {
-					tr.confirmed.Store(size)
-				}
-				logDAV(ctx, runLogEntry{Operation: "上传结果核对", Source: d.source(), Result: "目录已确认", DurationMs: time.Since(started).Milliseconds(), ConfirmedBytes: size, Detail: "部分分片响应缺失，但唯一临时文件的名称和大小已核对；未重放整个上传"})
-				return it.FID, nil
-			}
-		}
-		if checkErr != nil {
-			logDAV(ctx, runLogEntry{Operation: "上传结果核对", Source: d.source(), Result: "失败", Error: checkErr.Error()})
-		}
-	}
-	return fid, err
+	// A listing by name and length cannot turn a failed part into success.
+	// A retry uses the same checkpoint and never publishes an unverified file.
+	return u.run(ctx, f)
 }
 
 func (u *wopanUploadSession) run(ctx context.Context, f io.ReaderAt) (string, error) {
@@ -415,6 +398,7 @@ func (u *wopanUploadSession) part(ctx context.Context, f io.ReaderAt, index, par
 				return "", failure
 			}
 		}
+		markUploadRetry(f, index)
 		if transient.Auth && u.refreshAuth != nil {
 			if lockErr := u.authLock.LockContext(ctx); lockErr != nil {
 				return "", lockErr
@@ -442,7 +426,7 @@ func (u *wopanUploadSession) part(ctx context.Context, f io.ReaderAt, index, par
 		if transient.RetryAfter > delay {
 			delay = transient.RetryAfter
 		}
-		retry := runLogEntry{Operation: "分片重试", Source: u.source, Result: "重试", Part: index, Parts: parts, Attempt: attempt + 1, Error: err.Error(), Detail: fmt.Sprintf("复用上传会话和分片编号；次数无上限；等待 %d ms；重试传输合计最多 1 片；失效连接将重建", delay.Milliseconds())}
+		retry := runLogEntry{Operation: "分片重试", Source: u.source, Result: "重试", Part: index, Parts: parts, Attempt: attempt + 1, Error: err.Error(), Detail: fmt.Sprintf("复用上传会话和分片编号；等待 %d ms；重试传输合计最多 1 片；失效连接将重建", delay.Milliseconds())}
 		connection.apply(&retry)
 		logDAV(ctx, retry)
 		if err = davWait(ctx, delay); err != nil {

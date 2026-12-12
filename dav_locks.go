@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
+
+	"golang.org/x/net/webdav"
 )
 
 // A canceled request must be able to leave a metadata lock's queue.
@@ -76,6 +79,48 @@ func pathsOverlap(a, b string) bool {
 }
 func (r *davReservations) acquire(ctx context.Context, targets ...string) (func(), error) {
 	return r.acquireForMounts(ctx, nil, targets)
+}
+
+// The outer service reserves these subtrees for the entire request, including
+// post-handler publication. The DAV lock system separately checks existing tokens.
+func (*davFS) MutationLockRoots(ctx context.Context) []string {
+	if s := davState(ctx); s != nil {
+		return s.lockRoots
+	}
+	return nil
+}
+
+// Background writes carry no client tokens. They must wait for all locks
+// on the affected trees to expire or be released, including descendant locks.
+func lockRecoveryPaths(locks webdav.LockSystem, paths ...string) (func(), error) {
+	if locks == nil {
+		return func() {}, nil
+	}
+	var tokens []string
+	release := func() {
+		for _, token := range tokens {
+			_ = locks.Unlock(time.Now(), token)
+		}
+	}
+	for i, name := range paths {
+		covered := false
+		for j, other := range paths {
+			if (other == name && j < i) || (other != name && (other == "/" || strings.HasPrefix(name, other+"/"))) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		token, err := locks.Create(time.Now(), webdav.LockDetails{Root: name, Duration: -1})
+		if err != nil {
+			release()
+			return nil, &davStatusError{Code: 423, Message: "恢复涉及的目录或子项被客户端锁定，保留事务", Err: err}
+		}
+		tokens = append(tokens, token)
+	}
+	return release, nil
 }
 
 func (r *davReservations) acquireForMounts(ctx context.Context, mounts []*davMount, targets []string) (func(), error) {

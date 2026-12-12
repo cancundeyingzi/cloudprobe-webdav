@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net/http"
 	"sync"
+	"time"
 )
 
 type byteWaiter struct {
@@ -161,10 +163,11 @@ func (b *byteBudget) takePart(ctx context.Context, size int64) (*uploadBuffer, f
 }
 
 type memoryPart struct {
-	data    *uploadBuffer
-	length  int
-	filled  int
-	release func()
+	data     *uploadBuffer
+	length   int
+	filled   int
+	release  func()
+	retrying bool
 }
 
 // A sequential producer and concurrent ReaderAt consumers. Retain every part
@@ -181,6 +184,10 @@ type memoryUploadSource struct {
 	inputDone                bool
 	err                      error
 	md5Hash, sha1Hash        hash.Hash
+	stallTimeout             time.Duration
+	retries                  int
+	stallTimer               *time.Timer
+	stallDeadline            time.Time
 }
 
 func newMemoryUploadSource(ctx context.Context, size, partSize, fileLimit int64, global *byteBudget, recovery *uploadRecovery) *memoryUploadSource {
@@ -362,15 +369,80 @@ func (s *memoryUploadSource) ConfirmPart(off, n int64) {
 	s.mu.Lock()
 	index := off / s.partSize
 	p := s.parts[index]
-	if p != nil && int64(p.filled) == n {
-		delete(s.parts, index)
-		p.data = nil
-		s.signal()
+	if p == nil || int64(p.filled) != n {
+		s.mu.Unlock()
+		return
 	}
+	delete(s.parts, index)
+	p.data = nil
+	if p.retrying {
+		s.retries--
+	}
+	if s.stallTimer != nil {
+		s.updateStallTimerLocked()
+	}
+	s.signal()
 	s.mu.Unlock()
-	if p != nil && int64(p.filled) == n {
-		p.release()
+	p.release()
+}
+
+// A healthy slow request has no stall clock. After a retryable cloud error,
+// only an acknowledgement releases pressure. Re-sending the same payload
+// cannot indefinitely occupy every buffer after the client goes away.
+func markUploadRetry(source io.ReaderAt, index int64) {
+	s, ok := source.(*memoryUploadSource)
+	if !ok {
+		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.parts[index-1]
+	if p == nil || p.retrying || s.ctx.Err() != nil || s.stallTimeout <= 0 {
+		return
+	}
+	p.retrying = true
+	s.retries++
+	if s.retries == 1 {
+		s.updateStallTimerLocked()
+	}
+}
+
+func (s *memoryUploadSource) updateStallTimerLocked() {
+	if s.retries == 0 || s.ctx.Err() != nil {
+		if s.stallTimer != nil {
+			s.stallTimer.Stop()
+			s.stallTimer = nil
+		}
+		return
+	}
+	s.stallDeadline = time.Now().Add(s.stallTimeout)
+	if s.stallTimer == nil {
+		s.stallTimer = time.AfterFunc(s.stallTimeout, s.checkStall)
+	} else {
+		s.stallTimer.Reset(s.stallTimeout)
+	}
+}
+
+func (s *memoryUploadSource) checkStall() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stallTimer == nil || s.ctx.Err() != nil || s.err != nil {
+		return
+	}
+	if left := time.Until(s.stallDeadline); left > 0 {
+		s.stallTimer.Reset(left)
+		return
+	}
+	s.abortLocked(&davStatusError{Code: http.StatusGatewayTimeout, Message: fmt.Sprintf("云端重试连续 %s 未确认分片，已停止本次上传，请重新提交完整文件", s.stallTimeout)})
+}
+
+func (s *memoryUploadSource) failure(fallback error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	return fallback
 }
 func (s *memoryUploadSource) FinishInput() error {
 	s.mu.Lock()
@@ -420,18 +492,27 @@ func (s *memoryUploadSource) Abort(err error) {
 		err = io.ErrClosedPipe
 	}
 	s.mu.Lock()
-	if s.err == nil {
-		s.err = err
-	}
-	s.signal()
+	s.abortLocked(err)
 	s.mu.Unlock()
+}
+
+func (s *memoryUploadSource) abortLocked(err error) {
+	if s.err != nil {
+		return
+	}
+	s.err = err
+	s.signal()
 	s.cancel()
+	if inbound, _ := s.ctx.Value(davInboundKey{}).(*davInboundBody); inbound != nil {
+		inbound.interrupt(&davUpstreamError{Message: err.Error(), Err: err})
+	}
 }
 
 // Call only after all cloud HTTP readers have joined.
 func (s *memoryUploadSource) Close() {
 	s.cancel()
 	s.mu.Lock()
+	s.updateStallTimerLocked()
 	parts := s.parts
 	s.parts = map[int64]*memoryPart{}
 	s.signal()

@@ -12,6 +12,7 @@ const transferFields = [
   ['upload_low_speed_mb','总体低速阈值 X（MB/s）',1,0.01,10000,0.01,'recovery-fields','recovery'],
   ['upload_low_seconds','持续低速检测窗口（秒）',5,1,120,1,'recovery-fields','recovery'],
   ['upload_recovery_tries','连续无效次数 Y',3,1,100,1,'recovery-fields','recovery'],
+  ['upload_stall_seconds','内存上传重试无确认超时（秒）',90,1,86400,1,'recovery-fields'],
   ['upload_memory_mib','单文件正文缓存上限（MiB）',32,5,1024,1,'memory-fields'],
   ['total_upload_memory_mib','全部上传正文内存上限（MiB）',128,5,4096,1,'memory-fields'],
   ['upload_spool_mib','磁盘暂存总上限（MiB，0 为自动）',0,0,4194304,1,'memory-fields'],
@@ -133,7 +134,7 @@ function openListPayload(account) {
 
 function renderLegacyBackup(host, task) {
   const row = document.createElement('div'), text = document.createElement('p');
-  text.textContent = '覆盖待核对 · ' + task.target + ' · 备份 ' + task.backup;
+  text.textContent = '覆盖待核对 · ' + task.target + (task.backup ? ' · 备份 ' + task.backup : '');
   text.style.overflowWrap = 'anywhere';
   const button = document.createElement('button');
   button.className = 'small';
@@ -142,9 +143,26 @@ function renderLegacyBackup(host, task) {
     button.disabled = true;
     try {
       const info = await api('webdav/review-backup', {id: task.id});
-      const question = info.intact ? '原路径的文件 ID 与记录一致，未发现备份。请先在云盘核对内容并确认操作已停止。仅结束本机待核验记录？\n' + info.target :
-        ['旧记录缺少内容版本，请先在联通云盘中核对备份。', info.backup + ' · ' + bytes(info.size),
-        '恢复到 ' + info.target, '确认备份内容无误，恢复原文件名？原路径必须为空。'].join('\n');
+      let question;
+      if (info.action === 'retain' || info.action === 'retain-missing') {
+        const detail = info.action === 'retain-missing'
+          ? '当前未找到旧备份。请先在云盘确认新目标完整，并查明备份去向。'
+          : '请先在云盘核对新目标和旧备份的完整性。';
+        question = [detail, info.target, '备份 ' + info.backup,
+          '确认仅结束本机记录并解除保护？不会删除云端文件，也不会继续自动清理备份。'].join('\n');
+      } else if (info.action === 'restore-only') {
+        question = ['旧记录缺少暂存文件或目录内容证据。请先在云盘确认原操作已停止。', '源 ' + info.source,
+          '备份 ' + info.backup, '确认仅恢复原目标路径并保留暂存内容？', info.target].join('\n');
+      } else if (info.action === 'rollback') {
+        question = ['请在云盘确认操作已停止，并核对以下对象。', '源 ' + info.source, '目标 ' + info.target,
+          '源或暂存名称 ' + info.temporary, info.backup ? '备份 ' + info.backup : '',
+          '确认撤回未完成的操作并恢复原有路径？不会删除暂存文件。'].filter(Boolean).join('\n');
+      } else if (info.intact) {
+        question = '原路径的对象 ID 与记录一致，未发现备份。请先在云盘核对内容并确认操作已停止。仅结束本机待核验记录？\n' + info.target;
+      } else {
+        question = ['请先在云盘中核对备份。', info.backup + ' · ' + bytes(info.size),
+          '恢复到 ' + info.target, '确认备份内容无误，恢复原名称？原路径必须为空。'].join('\n');
+      }
       if (!confirm(question)) return;
       await api('webdav/review-backup', {id: task.id, etag: info.etag, restore: true});
       await refreshUploadResume();
@@ -163,16 +181,28 @@ async function refreshUploadResume() {
     for (const backup of data.legacy_backups || []) renderLegacyBackup(host, backup);
     for (const task of data.tasks || []) {
       const row = document.createElement('div'), text = document.createElement('p');
-      text.textContent = (task.target || task.id) + ' · ' + (task.mode === 'memory' ? '正文纯内存' : '磁盘兼容') + ' · ' + task.state + ' · 云端已确认 ' + bytes(task.confirmed || 0) + ' / ' + bytes(task.size || 0);
+      text.textContent = task.corrupt
+        ? (task.target || task.id) + ' · ' + task.state
+        : (task.target || task.id) + ' · ' + (task.mode === 'memory' ? '正文纯内存' : '磁盘兼容') + ' · ' + task.state + ' · 云端已确认 ' + bytes(task.confirmed || 0) + ' / ' + bytes(task.size || 0);
       row.append(text);
       const actions = task.corrupt ? (task.can_forget ? [['forget','仅移除损坏记录']] : []) : [[task.paused ? 'resume' : 'pause',task.paused ? '继续' : '暂停'],['reset','放弃续传并重传']];
+      if (task.review) actions.push(['review','核对并归档冲突']);
       for (const [action,label] of actions) {
         const button = document.createElement('button'); button.className = 'small'; button.textContent = label;
         button.onclick = async () => {
           if (action === 'reset' && !confirm('先核验旧云端事务、必要时恢复原目标，再清理关联本地正文并放弃任务？未确认的云端会话将保留在历史记录。')) return;
-          if (action === 'forget' && !confirm('仅移除损坏记录？程序无法确定其关联正文，本地残留可能需要手动清理。')) return;
+          if (action === 'forget' && !confirm('请先核对云端原件、备份及暂存文件。确认仅移除损坏记录并解除对应写入保护？程序不会删除云端文件，本地残留可能需要手动清理。')) return;
           button.disabled = true;
-          try { await api('upload-resume',{id:task.id,action}); await refreshUploadResume(); }
+          try {
+            const info = await api('upload-resume',{id:task.id,action});
+            if (action === 'review') {
+              const question = ['请先核对云盘中的原件、备份及暂存文件。', info.target, '备份 ' + info.backup, '暂存 ' + info.stage,
+                '确认已处理冲突，仅归档本条本地记录并清理关联的本地暂存？此操作不改动云端文件。'].join('\n');
+              if (!confirm(question)) { button.disabled=false;return; }
+              await api('upload-resume',{id:task.id,action:'archive',evidence:info.evidence});
+            }
+            await refreshUploadResume();
+          }
           catch (e) { notice(e.message); button.disabled = false; }
         };
         row.append(button);

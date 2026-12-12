@@ -51,8 +51,35 @@ func (d *davFile) resumeUploaded(c *uploadCheckpoint, original *davEntry) (davEn
 	if err != nil {
 		return davEntry{}, err
 	}
-	if stage == nil || stage.Size != c.data.Size || !sameCheckpointObject(*stage, *uploaded) {
-		return davEntry{}, errors.New("已上传临时对象已移动或消失，保留续传记录等待核验；未重放上传")
+	if stage == nil && m.Provider == "wopan" && c.data.Backup != "" && original != nil && !c.data.committedBackup() {
+		// The staging file can be lost while the old backup is still intact.
+		// Require a second native snapshot before treating the stage as absent.
+		if err := davWait(d.ctx, 100*time.Millisecond); err != nil {
+			return davEntry{}, err
+		}
+		fresh, e := d.commitListing()
+		if e != nil {
+			return davEntry{}, e
+		}
+		found, e := uniqueNamedEntry(fresh, c.data.Stage)
+		if e != nil || found != nil {
+			return davEntry{}, errors.Join(errors.New("暂存列表尚未稳定"), e)
+		}
+		latest, e := uniqueNamedEntry(fresh, name)
+		if e != nil || !sameObservedEntry(target, latest) {
+			return davEntry{}, errors.Join(errUploadConflict, e)
+		}
+		first, e := uniqueNamedEntry(entries, c.data.Backup)
+		if e != nil {
+			return davEntry{}, e
+		}
+		second, e := uniqueNamedEntry(fresh, c.data.Backup)
+		if e != nil || !sameObservedEntry(first, second) {
+			return davEntry{}, errors.Join(errUploadConflict, e)
+		}
+		entries = fresh
+	} else if stage == nil || stage.Size != c.data.Size || !sameCheckpointObject(*stage, *uploaded) {
+		return davEntry{}, errors.Join(errUploadConflict, errors.New("已上传临时对象已移动或消失，保留续传记录等待核验；未重放上传"))
 	}
 	if c.data.Backup != "" {
 		backup, err := uniqueNamedEntry(entries, c.data.Backup)
@@ -60,11 +87,11 @@ func (d *davFile) resumeUploaded(c *uploadCheckpoint, original *davEntry) (davEn
 			return davEntry{}, err
 		}
 		if original == nil || backup != nil && !c.matchesBackup(m.Provider, *original, *backup) {
-			return davEntry{}, errors.New("旧备份的身份或版本发生变化，保留备份")
+			return davEntry{}, errors.Join(errUploadConflict, errors.New("旧备份的身份或版本发生变化，保留备份"))
 		}
 		if backup != nil {
 			if target != nil || d.original != nil {
-				return davEntry{}, errors.New("目标被占用，保留备份和暂存对象")
+				return davEntry{}, errors.Join(errUploadConflict, errors.New("目标被占用，保留备份和暂存对象"))
 			}
 			if err := d.checkUploadTarget(nil); err != nil {
 				return davEntry{}, err
@@ -76,7 +103,10 @@ func (d *davFile) resumeUploaded(c *uploadCheckpoint, original *davEntry) (davEn
 			}
 		}
 		if target == nil || !sameRenamedFile(m.Provider, *original, *target) {
-			return davEntry{}, errors.New("无法确认已恢复的原目标，保留上传记录")
+			return davEntry{}, errors.Join(errUploadConflict, errors.New("无法确认已恢复的原目标，保留上传记录"))
+		}
+		if stage == nil {
+			return davEntry{}, errRestoredMissingStage
 		}
 		if err := c.saveRestored(target); err != nil {
 			return davEntry{}, err
@@ -116,71 +146,8 @@ func (c *uploadCheckpoint) saveRestored(target *davEntry) error {
 	defer c.mu.Unlock()
 	c.data.Original, c.data.OriginalVersion = stored, target.ContentVersion
 	c.data.Backup, c.data.BackupETag = "", ""
+	c.data.BackupDeleteStarted = false
 	return c.saveLocked()
-}
-
-// Claims span upload sizes. A successful PUT awaiting cleanup must not be
-// mistaken for the next file's unfinished upload, even with the same size.
-type uploadClaim struct {
-	account, root, relative, backup, stage string
-}
-
-func (f *davFS) trackUpload(v *uploadCheckpointData) {
-	if !v.recoverableBackup() {
-		return
-	}
-	_, tail, ok := strings.Cut(strings.TrimPrefix(v.Target, "/"), "/")
-	if !ok || path.Clean("/"+tail) != "/"+tail || path.Base(tail) != v.TargetName {
-		return
-	}
-	dir := path.Dir("/" + tail)
-	f.pendingPUT.Store(v.Key, uploadClaim{v.Account, v.MountRoot, "/" + tail, path.Join(dir, v.Backup), path.Join(dir, v.Stage)})
-}
-
-func (f *davFS) loadPendingUploads() {
-	dir := filepath.Join(f.spool, "resume")
-	files, _ := os.ReadDir(dir)
-	for _, file := range files {
-		key, ok := strings.CutSuffix(file.Name(), ".bin")
-		if !ok || !file.Type().IsRegular() || !validOwnerID(key) {
-			continue
-		}
-		if c, err := readUploadCheckpoint(filepath.Join(dir, file.Name())); err == nil {
-			f.trackUpload(&c.data)
-		}
-	}
-}
-
-type recoveringUploadKey struct{}
-
-func (f *davFS) checkPendingUploads(ctx context.Context, mounts []*davMount, targets []string) error {
-	owner, _ := ctx.Value(recoveringUploadKey{}).(string)
-	var conflict bool
-	f.pendingPUT.Range(func(key, value any) bool {
-		if owner == key.(string) {
-			return true
-		}
-		p := value.(uploadClaim)
-		for _, m := range mounts {
-			if m.Provider != "wopan" || m.Identity != p.account {
-				continue
-			}
-			for _, name := range targets {
-				rel, ok := relativeDAVPath(m, path.Clean(name))
-				// Changing roots can project the same file onto a different
-				// relative path. Do not assume those paths are disjoint.
-				if ok && (p.root != "" && m.Root != p.root || pathsOverlap(rel, p.relative) || pathsOverlap(rel, p.backup) || pathsOverlap(rel, p.stage)) {
-					conflict = true
-					return false
-				}
-			}
-		}
-		return true
-	})
-	if conflict {
-		return davLocalError(ctx, 423, "上次上传的备份仍在核验，请稍后重试")
-	}
-	return nil
 }
 
 func (s *davService) watchUploadCommits(ctx context.Context) {
@@ -206,7 +173,7 @@ func (s *davService) watchUploadCommits(ctx context.Context) {
 			if err != nil && ctx.Err() == nil {
 				next[key] = err.Error()
 				if last[key] != err.Error() && s.manager != nil {
-					s.manager.app.event(s.safeError(fmt.Errorf("上传备份待核验 %s：%w", v.(uploadClaim).relative, err)))
+					s.manager.app.event(s.safeError(fmt.Errorf("上传备份待核验 %s：%w", v.(uploadClaim).Target, err)))
 				}
 			}
 			return true
@@ -222,94 +189,40 @@ func (v *uploadCheckpointData) recoverableBackup() bool {
 		strings.HasPrefix(v.Backup, "CloudProbe-backup-") && safeFilename(v.Backup) == nil && v.Backup != v.TargetName
 }
 
-func (s *davService) recoverUpload(ctx context.Context, dir, key string) (result error) {
+var errRestoredMissingStage = errors.New("暂存对象缺失，原目标已恢复，需重新上传")
+
+func (s *davService) recoverUpload(ctx context.Context, dir, key string) error {
 	lease, err := acquireKeyLease(ctx, dir, key)
 	if err != nil {
 		return err
 	}
 	defer lease.Close()
-	// Drop the claim before releasing the task lease. An immediate new PUT
-	// may acquire the same key and publish its own recovery record.
-	defer func() {
-		if result == nil {
-			s.fs.pendingPUT.Delete(key)
-		}
-	}()
 	c, err := readUploadCheckpoint(filepath.Join(dir, key+".bin"))
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) || err == nil && !c.data.recoverableBackup() {
+		s.fs.pendingPUT.Delete(key)
 		return nil
 	}
-	if err != nil || !c.data.recoverableBackup() {
-		return err
-	}
-	if c.data.Paused {
-		return errors.New("已暂停，保留原备份和路径保护")
-	}
-	if c.data.MountRoot != "" {
-		_, tail, ok := strings.Cut(strings.TrimPrefix(c.data.Target, "/"), "/")
-		if !ok {
-			return os.ErrInvalid
-		}
-		var mounted bool
-		for _, m := range s.fs.mountSnapshot() {
-			if m.Provider == "wopan" && m.Identity == c.data.Account && m.Root == c.data.MountRoot && m.Writable {
-				c.data.Target = "/" + m.Alias + "/" + tail
-				mounted = true
-				break
-			}
-		}
-		if !mounted {
-			return errors.New("等待原账号和根目录挂载")
-		}
-	}
-	ctx = context.WithValue(ctx, recoveringUploadKey{}, key)
-	ctx = context.WithValue(ctx, davRequestKey{}, &davRequestState{method: "PUT 恢复"})
-	ctx = context.WithValue(ctx, uploadCheckpointKey{}, c)
-	if s.manager != nil {
-		ctx = newRunTrace(ctx, s.manager.app.runLog, "PUT 恢复", c.data.Target)
-	}
-	release, err := s.reserveCheckpointPaths(ctx, &c.data)
 	if err != nil {
 		return err
 	}
-	defer release()
-	s.fs.refreshPath(c.data.Target)
-	p, name, err := s.fs.parent(ctx, c.data.Target)
-	if err != nil {
-		return err
-	}
-	m := p.mount
-	if m == nil || !m.Writable || m.Provider != c.data.Provider || m.Identity != c.data.Account || p.entry.ID != c.data.Parent || name != c.data.TargetName || c.data.Channel != "" {
-		return errors.New("等待原账号和父目录挂载")
-	}
-	defer s.fs.invalidate(m)
-	d := &davFile{fs: s.fs, ctx: scopedDAV(ctx, m, c.data.Target), name: c.data.Target, node: davNode{mount: m, parent: p.entry.ID, entry: davEntry{Item: Item{Name: name}}}}
-	if _, err = d.resumeUploaded(c, c.data.Original); err != nil {
-		return err
-	}
-	if d.cleanupPending {
-		return errors.New("已提交，旧备份待清理")
-	}
-	if d.committed == nil {
-		return nil
-	}
-	if err := c.cleanupSpool(""); err != nil {
-		return err
-	}
-	return c.complete()
+	return s.reconcileUploads(ctx, c, false)
 }
 
-func (s *davService) reserveCheckpointPaths(ctx context.Context, v *uploadCheckpointData) (func(), error) {
-	paths := []string{v.Target}
-	for _, name := range []string{v.Backup, v.Stage} {
-		if name != "" {
-			if safeFilename(name) != nil || name == path.Base(v.Target) {
-				return nil, errors.New("续传记录中的临时名称无效")
+func (s *davService) reserveCheckpointPaths(ctx context.Context, records ...*uploadCheckpointData) (func(), error) {
+	paths := []string{records[0].Target}
+	owners := make(recoveringUploadKeys)
+	for _, v := range records {
+		owners[v.Key] = true
+		for _, name := range []string{v.Backup, v.Stage} {
+			if name != "" {
+				if safeFilename(name) != nil || name == path.Base(v.Target) {
+					return nil, errors.New("续传记录中的临时名称无效")
+				}
+				paths = append(paths, path.Join(path.Dir(v.Target), name))
 			}
-			paths = append(paths, path.Join(path.Dir(v.Target), name))
 		}
 	}
-	ctx = context.WithValue(ctx, recoveringUploadKey{}, v.Key)
+	ctx = context.WithValue(ctx, recoveringUploadKey{}, owners)
 	release, err := s.fs.reserve(ctx, paths...)
 	if err != nil {
 		return nil, err

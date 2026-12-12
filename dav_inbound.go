@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -100,7 +101,8 @@ func (b *davBody) readChecked(p []byte) (int, error) {
 		// the upload and preserve the existing timeout and size-limit status.
 		var status *davStatusError
 		var limit *http.MaxBytesError
-		if errors.As(err, &status) || errors.As(err, &limit) {
+		var cloud *davUpstreamError
+		if errors.As(err, &status) || errors.As(err, &limit) || errors.As(err, &cloud) {
 			return 0, err
 		}
 		return 0, &davStatusError{Code: http.StatusBadRequest, Message: "客户端上传正文读取失败", Err: err}
@@ -115,11 +117,29 @@ func (b *davBody) readChecked(p []byte) (int, error) {
 // queueing and memory backpressure between reads do not consume this timeout.
 type davInboundBody struct {
 	io.ReadCloser
-	controller *http.ResponseController
-	writer     http.ResponseWriter
-	timeout    time.Duration
-	remaining  int64
-	done       bool
+	controller  *http.ResponseController
+	writer      http.ResponseWriter
+	timeout     time.Duration
+	remaining   int64
+	done        bool
+	readMu      sync.Mutex
+	reading     bool
+	interrupted error
+}
+
+type davInboundKey struct{}
+
+// A canceled uploader can be blocked inside the client socket read. Wake
+// only its current Read; never set a deadline on a later keep-alive request.
+func (b *davInboundBody) interrupt(err error) {
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+	if b.interrupted == nil {
+		b.interrupted = err
+	}
+	if b.reading {
+		_ = b.controller.SetReadDeadline(time.Now())
+	}
 }
 
 func newDAVInboundBody(w http.ResponseWriter, r *http.Request, timeout time.Duration) *davInboundBody {
@@ -130,11 +150,26 @@ func newDAVInboundBody(w http.ResponseWriter, r *http.Request, timeout time.Dura
 }
 
 func (b *davInboundBody) Read(p []byte) (int, error) {
+	b.readMu.Lock()
+	if b.interrupted != nil {
+		b.readMu.Unlock()
+		return 0, b.interrupted
+	}
 	if err := b.controller.SetReadDeadline(time.Now().Add(b.timeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		b.readMu.Unlock()
 		return 0, err
 	}
-	defer b.controller.SetReadDeadline(time.Time{})
+	b.reading = true
+	b.readMu.Unlock()
 	n, err := b.ReadCloser.Read(p)
+	b.readMu.Lock()
+	b.reading = false
+	_ = b.controller.SetReadDeadline(time.Time{})
+	interrupted := b.interrupted
+	b.readMu.Unlock()
+	if interrupted != nil {
+		return n, interrupted
+	}
 	if b.remaining >= 0 {
 		b.remaining -= int64(n)
 	}

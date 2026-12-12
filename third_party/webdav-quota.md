@@ -1,4 +1,4 @@
-# WebDAV 容量扩展的本地补丁
+# WebDAV 本地补丁
 
 基于 `golang.org/x/net v0.61.0`，保留原 BSD 许可证。没有更改依赖版本。
 
@@ -9,8 +9,9 @@
 - 应用只对目录返回配额；文件保留原有大小等属性。
 - 1.6.1 补充：`webdav.go` 的 `handleLock` 传播创建资源时的 `File.Close()` 错误，使原有失败清理释放刚创建的锁。仅明确不存在时创建资源，并用 `O_EXCL` 避免查询错误或创建竞争截断已有内容。正常 LOCK、UNLOCK 与响应格式不变，回归见两组 maintenance 测试。
 - 1.10.0 补充：`handlePut` 在成功 Close 后查询可选 `CommittedInfo()`，使用已经核验的最终云端对象生成 ETag；无法提供最终信息时省略响应 ETag。普通文件系统保持既有流程，避免将临时占位元数据作为已提交对象的验证器。
+- `tree_lock.go` 为使用内存锁表且实现 `MutationLockRoots` 的文件系统增加目录写锁核验。DELETE 检查删除路径，COPY 只检查目标，MOVE 检查源、目标及适用的中间路径。处理器检查这些路径上的锁、覆盖这些路径的祖先锁以及子项锁。只有在对应资源的 `If` 条件列表匹配时，其中未被 `Not` 否定的令牌才能授权。后台恢复没有客户端令牌，遇到锁冲突时保留记录，等待后续处理。
 
-离线构建使用 `-mod=vendor`。可重放补丁保存在 `third_party/webdav.patch`，包含上述三个源文件的修改。
+离线构建使用 `-mod=vendor`。可重放补丁保存在 `third_party/webdav.patch`，涵盖 `quota.go`、`prop.go`、`webdav.go` 和 `tree_lock.go`。
 
 在当前依赖树检查补丁完整性：
 
@@ -28,4 +29,4 @@ go test -mod=vendor ./...
 go vet -mod=vendor ./...
 ```
 
-升级 x/net 时应逐项检查补丁是否仍适用，再更新补丁文件。容量、失败 LOCK 清理和最终 PUT ETag 都需要回归。`publicsuffix/data` 的三个嵌入数据文件也必须随源码提交；CI 的干净构建会检查是否遗漏。
+升级 x/net 时应逐项检查补丁是否仍适用，再更新补丁文件。回归范围包括容量、失败 LOCK 清理、最终 PUT ETag、子项锁和带资源标签的 `If` 条件。`publicsuffix/data` 的三个嵌入数据文件也必须随源码提交，CI 的干净构建会检查是否遗漏。

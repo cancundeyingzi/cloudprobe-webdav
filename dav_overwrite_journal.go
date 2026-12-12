@@ -23,8 +23,14 @@ const (
 	overwriteBackedUp   = "backed_up"
 	overwritePublishing = "publishing"
 	overwriteMoving     = "moving"
+	overwriteReturning  = "returning"
 	overwriteCommitted  = "committed"
 	overwriteRestoring  = "restoring"
+
+	// Only committed replacements have a deletion step. Older records
+	// have no marker and may already have dispatched the removal.
+	backupDeletePending = "pending"
+	backupDeleteIntent  = "intent"
 )
 
 type overwriteMount struct {
@@ -50,21 +56,27 @@ type overwriteObject struct {
 }
 
 type overwriteRecord struct {
-	Version    int               `json:"version"`
-	ID         string            `json:"id"`
-	Mount      overwriteMount    `json:"mount"`
-	Method     string            `json:"method"`
-	Channel    cloudChannelID    `json:"channel,omitempty"`
-	Phase      string            `json:"phase"`
-	Source     overwriteLocation `json:"source"`
-	Target     overwriteLocation `json:"target"`
-	From       overwriteObject   `json:"source_object"`
-	SourceTree string            `json:"source_tree,omitempty"`
-	Original   overwriteObject   `json:"original_object"`
-	Result     overwriteObject   `json:"result_object"`
-	Backup     string            `json:"backup_name"`
-	BackupTree string            `json:"backup_tree,omitempty"`
-	Partial    string            `json:"partial_name"`
+	Version      int               `json:"version"`
+	ID           string            `json:"id"`
+	Mount        overwriteMount    `json:"mount"`
+	Method       string            `json:"method"`
+	Channel      cloudChannelID    `json:"channel,omitempty"`
+	Phase        string            `json:"phase"`
+	Source       overwriteLocation `json:"source"`
+	Target       overwriteLocation `json:"target"`
+	From         overwriteObject   `json:"source_object"`
+	SourceTree   string            `json:"source_tree,omitempty"`
+	Intermediate overwriteObject   `json:"intermediate_object,omitzero"`
+	NewMove      bool              `json:"new_move,omitempty"`  // A two-step MOVE into a previously vacant path.
+	Uncertain    bool              `json:"uncertain,omitempty"` // An issued request returned without a definite outcome.
+	Original     overwriteObject   `json:"original_object"`
+	Result       overwriteObject   `json:"result_object"`
+	ResultTree   string            `json:"result_tree,omitempty"`
+	Stage        string            `json:"stage_name,omitempty"`
+	Backup       string            `json:"backup_name"`
+	BackupTree   string            `json:"backup_tree,omitempty"`
+	BackupDelete string            `json:"backup_delete,omitempty"`
+	Partial      string            `json:"partial_name"`
 }
 
 func overwriteNames(id, target string) (backup, partial string) {
@@ -87,9 +99,27 @@ func (r overwriteRecord) validate(id string) error {
 		}
 	}
 	backup, partial := overwriteNames(id, r.Target.Path)
-	if r.Backup != backup || r.Partial != partial || r.Source.Path == r.Target.Path ||
-		!nativeOverwriteID(r.Original.ID) || r.Original.ETag == "" || r.From.ID == "" || r.From.ETag == "" {
+	if r.Backup != backup || r.Partial != partial || pathsOverlap(r.Source.Path, r.Target.Path) ||
+		r.From.ID == "" || r.From.ETag == "" {
 		return errors.New("源目标身份或备份名称无效")
+	}
+	if r.NewMove {
+		if r.intermediatePath() == "" || r.Original != (overwriteObject{}) || r.Phase != overwriteMoving && r.Phase != overwriteReturning && r.Phase != overwriteCommitted {
+			return errors.New("无覆盖跨目录移动记录无效")
+		}
+	} else if !nativeOverwriteID(r.Original.ID) || r.Original.ETag == "" {
+		return errors.New("原对象身份缺失")
+	}
+	if r.Intermediate.ID != "" && (r.intermediatePath() == "" || r.Intermediate.ID != r.From.ID || r.Intermediate.Directory != r.From.Directory || r.Intermediate.ETag == "") {
+		return errors.New("移动中间对象身份无效")
+	}
+	if r.Stage != "" && (r.Method != "COPY" || r.Result.Directory || !validCopyChildName(r.Stage) || !strings.HasPrefix(r.Stage, "CloudProbe-upload-") || r.Stage == path.Base(r.Target.Path)) {
+		return errors.New("文件复制暂存名称无效")
+	}
+	if r.ResultTree != "" {
+		if b, e := hex.DecodeString(r.ResultTree); e != nil || len(b) != 32 || r.Method != "COPY" || !r.Result.Directory {
+			return errors.New("复制目标子树摘要无效")
+		}
 	}
 	if !nativeOverwriteID(r.Target.Parent) || r.Method == "MOVE" && (!nativeOverwriteID(r.From.ID) || !nativeOverwriteID(r.Source.Parent)) {
 		return errors.New("MOVE 源对象缺少原生身份")
@@ -102,6 +132,9 @@ func (r overwriteRecord) validate(id string) error {
 			return errors.New("备份目录缺少子树核验记录")
 		}
 	}
+	if r.BackupDelete != "" && (r.NewMove || r.Phase != overwriteCommitted || r.BackupDelete != backupDeletePending && r.BackupDelete != backupDeleteIntent) {
+		return errors.New("备份删除状态无效")
+	}
 	if r.SourceTree != "" {
 		if decoded, err := hex.DecodeString(r.SourceTree); r.Method != "MOVE" || !r.From.Directory || err != nil || len(decoded) != 32 {
 			return errors.New("MOVE 源目录的子树核验记录无效")
@@ -112,6 +145,10 @@ func (r overwriteRecord) validate(id string) error {
 	case overwriteMoving:
 		if r.Method != "MOVE" {
 			return errors.New("移动阶段无效")
+		}
+	case overwriteReturning:
+		if r.intermediatePath() == "" || r.Intermediate.ID == "" {
+			return errors.New("中间路径恢复阶段无效")
 		}
 	case overwritePublishing:
 		if r.Method != "COPY" || r.Result.ID == "" {
@@ -278,9 +315,50 @@ func (j *overwriteJournal) current(id string) (overwriteRecord, bool) {
 	return r, ok
 }
 
-func (r overwriteRecord) paths() [4]string {
+// Wopan renames inside the source folder before changing its parent. Derive
+// this extra location for both new transactions and older interrupted moves.
+func wopanMoveIntermediate(source, target string) string {
+	if path.Dir(source) == path.Dir(target) || path.Base(source) == path.Base(target) {
+		return ""
+	}
+	return path.Join(path.Dir(source), path.Base(target))
+}
+
+func (r overwriteRecord) intermediatePath() string {
+	if r.Method != "MOVE" || r.Mount.Provider != "wopan" {
+		return ""
+	}
+	return wopanMoveIntermediate(r.Source.Path, r.Target.Path)
+}
+
+func (r overwriteRecord) paths() []string {
 	parent := path.Dir(r.Target.Path)
-	return [4]string{r.Source.Path, r.Target.Path, path.Join(parent, r.Backup), path.Join(parent, r.Partial)}
+	names := []string{r.Source.Path, r.Target.Path}
+	if !r.NewMove {
+		names = append(names, path.Join(parent, r.Backup), path.Join(parent, r.Partial))
+	}
+	if r.Stage != "" {
+		names = append(names, path.Join(parent, r.Stage))
+	}
+	if mid := r.intermediatePath(); mid != "" {
+		names = append(names, mid)
+	}
+	return names
+}
+
+func (r overwriteRecord) mountedPaths(m *davMount) []string {
+	names := r.paths()
+	for i := range names {
+		names[i] = "/" + m.Alias + names[i]
+	}
+	return names
+}
+
+func (r overwriteRecord) writePaths(names []string) []string {
+	if r.Method == "COPY" {
+		return names[1:]
+	}
+	return names
 }
 
 func (j *overwriteJournal) conflict(m overwriteMount, target, owner string) string {

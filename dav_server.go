@@ -296,7 +296,7 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Keep net/http's original request body intact. It inspects that concrete
 	// body during early close to half-close TCP and let the error response reach
 	// a client that is still uploading, before resetting the connection.
-	r = r.WithContext(r.Context())
+	r = r.WithContext(context.WithValue(r.Context(), davInboundKey{}, inbound))
 	r.Body = inbound
 	defer inbound.finish()
 	s.requestOnce.Do(func() { s.requestSlots = make(chan struct{}, 256) })
@@ -458,9 +458,11 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		parts := strings.Split(strings.Trim(target, "/"), "/")
 		writable := false
+		provider := ""
 		for _, m := range s.fs.mountSnapshot() {
 			if m.Alias == parts[0] {
 				writable = m.Writable
+				provider = m.Provider
 			}
 		}
 		if !writable {
@@ -480,8 +482,26 @@ func (s *davService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			state.expectedSize = size
 		}
 		targets := []string{target}
-		if r.Method == "COPY" || r.Method == "MOVE" {
-			targets = []string{strings.TrimPrefix(r.URL.Path, "/dav"), state.destination}
+		switch r.Method {
+		case "COPY":
+			// Reserve the source against concurrent modification, but COPY
+			// does not require a write token for its read-only source.
+			targets = []string{state.source, state.destination}
+			state.lockRoots = []string{state.destination}
+		case "MOVE":
+			targets = []string{state.source, state.destination}
+			if provider == "wopan" {
+				if mid := wopanMoveIntermediate(state.source, state.destination); mid != "" {
+					if pathsOverlap(mid, state.destination) || pathsOverlap(mid, state.source) {
+						http.Error(rw, "移动的中间名称与源路径或目标路径冲突", http.StatusConflict)
+						return
+					}
+					targets = append(targets, mid)
+				}
+			}
+			state.lockRoots = targets
+		case "DELETE":
+			state.lockRoots = targets
 		}
 		release, reserveErr := s.fs.reserve(r.Context(), targets...)
 		if reserveErr != nil {

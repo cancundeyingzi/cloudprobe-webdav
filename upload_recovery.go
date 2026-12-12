@@ -156,7 +156,7 @@ func (c *uploadRecovery) observe(now time.Time) {
 		c.failures++
 		if c.failures >= c.options.UploadRecoveryTries {
 			c.limited = true
-			event = &runLogEntry{Operation: "总体上传低速恢复", Source: "全部上传任务", Result: "按带宽受限处理", BytesPerSecond: c.rate, Detail: fmt.Sprintf("连续 %d 次无明显改善；本次服务运行停止主动暂停，传输及故障无限重试继续", c.failures)}
+			event = &runLogEntry{Operation: "总体上传低速恢复", Source: "全部上传任务", Result: "按带宽受限处理", BytesPerSecond: c.rate, Detail: fmt.Sprintf("连续 %d 次无明显改善，本次服务运行停止主动暂停，分片重试仍按各自的超时设置执行", c.failures)}
 			return
 		}
 	}

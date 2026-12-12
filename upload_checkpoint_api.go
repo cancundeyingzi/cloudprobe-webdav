@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,6 +21,16 @@ type activeCheckpoint struct {
 var activeCheckpoints sync.Map
 
 func readUploadCheckpoint(file string) (*uploadCheckpoint, error) {
+	return readCheckpointFile(file, true)
+}
+
+// A valid manifest alone is enough to protect an unresolved path. Never
+// mutate, retire or replay a checkpoint obtained without verifying its pages.
+func readUploadHeader(file string) (*uploadCheckpoint, error) {
+	return readCheckpointFile(file, false)
+}
+
+func readCheckpointFile(file string, loadPages bool) (*uploadCheckpoint, error) {
 	f, err := os.Open(file)
 	if err != nil {
 		return nil, err
@@ -39,14 +48,30 @@ func readUploadCheckpoint(file string) (*uploadCheckpoint, error) {
 		return nil, err
 	}
 	c := &uploadCheckpoint{file: file}
-	if err = json.Unmarshal(b, &c.data); err != nil {
+	if err = c.loadManifest(b, loadPages); err != nil {
 		return nil, err
 	}
-	if c.data.Version != 1 || c.data.Parts == nil || filepath.Base(file) != c.data.Key+".bin" {
+	if filepath.Base(file) != c.data.Key+".bin" {
 		return nil, os.ErrInvalid
 	}
 	c.restoreEntryMetadata()
 	return c, nil
+}
+
+// A damaged page log does not invalidate its parent manifest or widen the
+// startup path reservation. Show only evidence obtained while holding the lease.
+func unreadableUploadRow(file, key string, err error) map[string]any {
+	var pathError *os.PathError
+	row := map[string]any{"id": key, "corrupt": true, "can_forget": !errors.As(err, &pathError)}
+	if header, e := readUploadHeader(file); e == nil {
+		row["target"], row["mode"], row["size"] = header.data.Target, header.data.Mode, header.data.Size
+		row["state"] = "分片日志无法读取，请核对云端文件和暂存记录"
+	} else if claim := loadUploadClaim(file, key); claim.Account != "" {
+		row["target"], row["state"] = claim.Target, "记录无法读取，路径已保护，请核对云端原件及备份"
+	} else {
+		row["state"] = "记录无法定位，启动时会暂停联通写入，请核对云端文件和本地记录"
+	}
+	return row
 }
 
 func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
@@ -63,10 +88,7 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			key := strings.TrimSuffix(entry.Name(), ".bin")
-			if len(key) != 64 {
-				continue
-			}
-			if _, err := hex.DecodeString(key); err != nil {
+			if !validOwnerID(key) {
 				continue
 			}
 			file := filepath.Join(dir, entry.Name())
@@ -87,12 +109,14 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				c, err = readUploadCheckpoint(file)
-				_ = lease.Close()
 				if err != nil {
-					var pathError *os.PathError
-					rows = append(rows, map[string]any{"id": key, "state": "记录无法读取，需手动处理", "corrupt": true, "can_forget": !errors.As(err, &pathError)})
+					if !os.IsNotExist(err) {
+						rows = append(rows, unreadableUploadRow(file, key, err))
+					}
+					_ = lease.Close()
 					continue
 				}
+				_ = lease.Close()
 			}
 			state := "等待客户端重传并续传云端"
 			if ok {
@@ -103,6 +127,15 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			if c.data.committedBackup() {
 				state = "已提交，等待后台核验清理旧备份"
+			}
+			review := false
+			if !ok && g.dav != nil && c.data.recoverableBackup() {
+				if s := g.dav.currentService(); s != nil {
+					if item, found := s.fs.pendingPUT.Load(key); found && item.(uploadClaim).conflict {
+						review = true
+						state = "云端身份或版本冲突，请核对后处理"
+					}
+				}
 			}
 			if c.data.Paused {
 				state = "已暂停"
@@ -118,7 +151,7 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 					confirmed += max(int64(0), min(session.PartSize, c.data.Size-(index-1)*session.PartSize))
 				}
 			}
-			rows = append(rows, map[string]any{"id": key, "target": c.data.Target, "provider": c.data.Provider, "size": c.data.Size, "confirmed": confirmed, "parts": len(c.data.Parts), "state": state, "updated": c.data.Updated, "paused": c.data.Paused, "mode": c.data.Mode})
+			rows = append(rows, map[string]any{"id": key, "target": c.data.Target, "provider": c.data.Provider, "size": c.data.Size, "confirmed": confirmed, "parts": len(c.data.Parts), "state": state, "updated": c.data.Updated, "paused": c.data.Paused, "mode": c.data.Mode, "review": review})
 			if ok {
 				c.mu.Unlock()
 			}
@@ -131,18 +164,17 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		ID     string `json:"id"`
-		Action string `json:"action"`
+		ID       string `json:"id"`
+		Action   string `json:"action"`
+		Evidence string `json:"evidence"`
 	}
-	if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&input) != nil || len(input.ID) != 64 {
+	// On Windows, differently cased names can point to the same file but
+	// different in-memory leases. Never mistake a key mismatch for corruption.
+	if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&input) != nil || !validOwnerID(input.ID) || input.ID != strings.ToLower(input.ID) {
 		http.Error(w, "invalid task", 400)
 		return
 	}
-	if _, err := hex.DecodeString(input.ID); err != nil {
-		http.Error(w, "invalid task", 400)
-		return
-	}
-	if input.Action != "pause" && input.Action != "resume" && input.Action != "reset" && input.Action != "forget" {
+	if input.Action != "pause" && input.Action != "resume" && input.Action != "reset" && input.Action != "forget" && input.Action != "review" && input.Action != "archive" {
 		http.Error(w, "invalid action", 400)
 		return
 	}
@@ -182,12 +214,20 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 			g.fail(w, readErr)
 			return
 		}
-		err = os.Remove(file)
+		err = (&uploadCheckpoint{file: file}).removeFilesLocked()
 	} else {
 		var c *uploadCheckpoint
 		c, err = readUploadCheckpoint(file)
 		if err == nil {
-			if input.Action == "reset" {
+			if input.Action == "review" || input.Action == "archive" || (input.Action == "reset" && c.data.recoverableBackup()) {
+				info, e := g.manageUploadBackup(r.Context(), c, input.Action, input.Evidence)
+				if e != nil {
+					g.fail(w, e)
+					return
+				}
+				respondJSON(w, 200, info)
+				return
+			} else if input.Action == "reset" {
 				err = g.retireCheckpointCloud(r.Context(), c)
 				if err == nil {
 					err = c.discard()
@@ -201,6 +241,11 @@ func (g *guiApp) checkpointAPI(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		g.fail(w, err)
 		return
+	}
+	if (input.Action == "forget" || input.Action == "reset") && g.dav != nil {
+		if s := g.dav.currentService(); s != nil {
+			s.fs.pendingPUT.Delete(input.ID)
+		}
 	}
 	respondJSON(w, 200, map[string]any{"ok": true})
 }

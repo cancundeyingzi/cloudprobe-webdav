@@ -117,6 +117,14 @@ func (h *Handler) lock(now time.Time, root string) (token string, status int, er
 }
 
 func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func(), status int, err error) {
+	if fs, ok := h.FileSystem.(mutationLockFS); ok {
+		if roots := fs.MutationLockRoots(r.Context()); len(roots) != 0 {
+			if locks, ok := h.LockSystem.(*memLS); ok {
+				return h.confirmMutationLocks(r, locks, roots)
+			}
+			return nil, StatusLocked, ErrLocked
+		}
+	}
 	hdr := r.Header.Get("If")
 	if hdr == "" {
 		// An empty If header means that the client hasn't previously created locks.

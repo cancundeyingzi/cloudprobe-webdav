@@ -18,33 +18,35 @@ import (
 // Only acknowledged cloud parts are durable. Local bodies remain ordinary
 // request spools: CloudDrive2 may resend them without retransmitting cloud parts.
 type uploadCheckpointData struct {
-	Version         int              `json:"version"`
-	Key             string           `json:"key"`
-	Stage           string           `json:"stage"`
-	Size            int64            `json:"size"`
-	Updated         time.Time        `json:"updated"`
-	Session         json.RawMessage  `json:"session,omitempty"`
-	Parts           map[int64]string `json:"parts"`
-	Uploaded        *davEntry        `json:"uploaded,omitempty"`
-	Original        *davEntry        `json:"original,omitempty"`
-	Backup          string           `json:"backup,omitempty"`
-	BackupETag      string           `json:"backup_etag,omitempty"`
-	MountRoot       string           `json:"mount_root,omitempty"`
-	Target          string           `json:"target"`
-	Provider        string           `json:"provider"`
-	Channel         cloudChannelID   `json:"channel,omitempty"`
-	Paused          bool             `json:"paused"`
-	OriginalVersion string           `json:"original_version,omitempty"`
-	UploadedVersion string           `json:"uploaded_version,omitempty"`
-	Spool           string           `json:"spool,omitempty"`
-	Mode            string           `json:"mode,omitempty"`
-	Hashes          map[int64]string `json:"part_hashes"`
-	Invalid         bool             `json:"invalid,omitempty"`
-	Account         string           `json:"account_identity,omitempty"`
-	Parent          string           `json:"parent_id,omitempty"`
-	TargetName      string           `json:"target_name,omitempty"`
+	Version             int              `json:"version"`
+	Key                 string           `json:"key"`
+	Stage               string           `json:"stage"`
+	Size                int64            `json:"size"`
+	Updated             time.Time        `json:"updated"`
+	Session             json.RawMessage  `json:"session,omitempty"`
+	Parts               map[int64]string `json:"parts"`
+	Uploaded            *davEntry        `json:"uploaded,omitempty"`
+	Original            *davEntry        `json:"original,omitempty"`
+	Backup              string           `json:"backup,omitempty"`
+	BackupETag          string           `json:"backup_etag,omitempty"`
+	BackupDeleteStarted bool             `json:"backup_delete_started,omitempty"`
+	MountRoot           string           `json:"mount_root,omitempty"`
+	Target              string           `json:"target"`
+	Provider            string           `json:"provider"`
+	Channel             cloudChannelID   `json:"channel,omitempty"`
+	Paused              bool             `json:"paused"`
+	OriginalVersion     string           `json:"original_version,omitempty"`
+	UploadedVersion     string           `json:"uploaded_version,omitempty"`
+	Spool               string           `json:"spool,omitempty"`
+	Mode                string           `json:"mode,omitempty"`
+	Hashes              map[int64]string `json:"part_hashes"`
+	Invalid             bool             `json:"invalid,omitempty"`
+	Account             string           `json:"account_identity,omitempty"`
+	Parent              string           `json:"parent_id,omitempty"`
+	TargetName          string           `json:"target_name,omitempty"`
 }
 type uploadCheckpoint struct {
+	pages        *checkpointPages
 	namespace    checkpointNamespace
 	mu           sync.Mutex
 	file         string
@@ -61,6 +63,16 @@ func checkpointFrom(ctx context.Context) *uploadCheckpoint {
 	return c
 }
 
+// History records describe retired cloud objects, never replayable parts.
+func (c *uploadCheckpoint) archiveData() uploadCheckpointData {
+	v := c.data
+	if c.pages != nil {
+		v.Hashes = nil
+		v.Parts = nil
+	}
+	return v
+}
+
 func (c *uploadCheckpoint) saveLocked() error {
 	if c.closed {
 		return errCheckpointRetired
@@ -69,18 +81,7 @@ func (c *uploadCheckpoint) saveLocked() error {
 		return nil
 	}
 	c.data.Updated = time.Now().UTC()
-	b, err := json.Marshal(c.data)
-	if err != nil {
-		return err
-	}
-	if len(b) > 4<<20 {
-		return errors.New("上传续传记录超过容量上限")
-	}
-	b, err = protectLocal(b)
-	if err != nil {
-		return err
-	}
-	return writePrivateBytes(c.file, b)
+	return c.storeManifestLocked()
 }
 func (c *uploadCheckpoint) session(v any) (bool, error) {
 	if c == nil {
@@ -103,6 +104,15 @@ func (c *uploadCheckpoint) setSession(v any) error {
 	if err != nil {
 		return err
 	}
+	var layout struct{ PartSize int64 }
+	if err = json.Unmarshal(b, &layout); err != nil {
+		return err
+	}
+	if layout.PartSize > 0 {
+		if err = validateCheckpointLayout(c.data.Size, layout.PartSize); err != nil {
+			return err
+		}
+	}
 	c.data.Session = b
 	return c.saveLocked()
 }
@@ -115,6 +125,17 @@ func (c *uploadCheckpoint) part(index int64) (string, bool) {
 	v, ok := c.data.Parts[index]
 	return v, ok
 }
+
+func (c *uploadCheckpoint) partHash(index int64) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hash, ok := c.data.Hashes[index]
+	return hash, ok
+}
+
 func (c *uploadCheckpoint) confirm(index int64, tag string) error {
 	if c == nil {
 		return nil
@@ -124,8 +145,14 @@ func (c *uploadCheckpoint) confirm(index int64, tag string) error {
 	if c.data.Invalid {
 		return errors.New("续传会话已失效，停止确认分片")
 	}
+	if prev, exists := c.data.Parts[index]; exists {
+		if prev != tag {
+			return errors.New("已确认分片的云端标识发生变化")
+		}
+		return nil
+	}
 	c.data.Parts[index] = tag
-	if err := c.saveLocked(); err != nil {
+	if err := c.savePartLocked(index, false); err != nil {
 		delete(c.data.Parts, index)
 		return err
 	}
@@ -186,20 +213,10 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 	c := &uploadCheckpoint{file: filepath.Join(dir, key+".bin"), namespace: ns}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { c.releaseLease(lease) }) }
-	f, err := os.Open(c.file)
+	saved, err := readUploadCheckpoint(c.file)
 	if err == nil {
-		b, readErr := io.ReadAll(io.LimitReader(f, (5<<20)+1))
-		_ = f.Close()
-		if readErr != nil || len(b) > 5<<20 {
-			release()
-			return nil, nil, errors.New("续传记录无法读取或超过上限，已保留原文件")
-		}
-		plain, e := unprotectLocal(b)
-		if e != nil {
-			release()
-			return nil, nil, e
-		}
-		if json.Unmarshal(plain, &c.data) != nil || c.data.Version != 1 || c.data.Key != key || c.data.Size != size || c.data.Parts == nil || !strings.HasPrefix(c.data.Stage, "CloudProbe-upload-") || safeFilename(c.data.Stage) != nil {
+		c.data, c.pages = saved.data, saved.pages
+		if c.data.Size != size || !strings.HasPrefix(c.data.Stage, "CloudProbe-upload-") || safeFilename(c.data.Stage) != nil {
 			release()
 			return nil, nil, errors.New("续传记录校验失败，已保留原文件")
 		}
@@ -217,7 +234,6 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 		c.data.Channel = ns.channel
 		c.data.TargetName = d.node.entry.Name
 		c.data.Target = d.name
-		c.restoreEntryMetadata()
 		if mode == "memory" && (c.data.Mode != "memory" || c.data.Hashes == nil) {
 			release()
 			return nil, nil, errors.New("内存续传记录缺少分片指纹，拒绝复用")
@@ -247,6 +263,7 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 			c.data.UploadedVersion = ""
 			c.data.Backup = ""
 			c.data.BackupETag = ""
+			c.data.BackupDeleteStarted = false
 			c.data.Original = d.original
 			c.data.OriginalVersion = ""
 			if d.original != nil {
@@ -264,8 +281,8 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 		// Old versions persisted empty memory candidates before checking the
 		// budget. They have no body progress to protect and may refer to an old
 		// target version after a successful disk fallback.
-		if mode == "memory" && !c.hasProgress() {
-			if err := os.Remove(c.file); err != nil && !os.IsNotExist(err) {
+		if mode == "memory" && c.emptyCandidate() {
+			if err := c.removeFilesLocked(); err != nil {
 				release()
 				return nil, nil, err
 			}
@@ -294,7 +311,7 @@ func (d *davFile) openCheckpointFor(signature string, size int64, mode string) (
 	}
 	if !os.IsNotExist(err) {
 		release()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("续传记录无法读取，已保留原文件：%w", err)
 	}
 	c.provisional = true
 	original, err := ns.nativeEntry(d.original)

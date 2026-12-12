@@ -72,6 +72,11 @@ func TestDAVOverwriteRecoveryFromDurablePhases(t *testing.T) {
 			switch test.change {
 			case "moved":
 				source := drive.entries[record.From.ID]
+				tree, err := overwriteTreeVersion(ctx, drive, source.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record.SourceTree = tree
 				if err := drive.Move(ctx, source, "", "target"); err != nil {
 					t.Fatal(err)
 				}
@@ -91,6 +96,12 @@ func TestDAVOverwriteRecoveryFromDurablePhases(t *testing.T) {
 				}
 				if test.change != "external" && test.change != "unrecorded-stage" {
 					record.Result = overwriteIdentity(result)
+					if record.Phase == overwriteCommitted {
+						record.ResultTree, err = overwriteTreeVersion(ctx, drive, result.ID)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
 				if test.change == "cleaned" {
 					if err := drive.Remove(ctx, drive.entries[record.Original.ID]); err != nil {
@@ -597,6 +608,10 @@ func TestDAVOverwriteRecoveryChecksAndRemovesBackupOnOwningChannel(t *testing.T)
 		t.Fatal(err)
 	}
 	record.Result = overwriteIdentity(target)
+	record.ResultTree, err = overwriteTreeVersion(t.Context(), base, target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.save(record, true); err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +619,9 @@ func TestDAVOverwriteRecoveryChecksAndRemovesBackupOnOwningChannel(t *testing.T)
 	mount.drive = &backupDAVDrive{primary: native}
 	fs := &davFS{mounts: []*davMount{mount}, overwrites: store}
 	done, err := fs.recoverOverwrite(t.Context(), mount, record)
-	if !done || err != nil || native.treeReads != 1 || native.exactRemoves != 1 {
+	// Both backup scans, before and after checking the published tree,
+	// must use the same native channel as the eventual removal.
+	if !done || err != nil || native.treeReads != 2 || native.exactRemoves != 1 {
 		t.Fatalf("recovery done=%v, reads=%d, removes=%d, err=%v", done, native.treeReads, native.exactRemoves, err)
 	}
 }

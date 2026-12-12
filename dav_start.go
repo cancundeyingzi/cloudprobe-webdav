@@ -218,6 +218,7 @@ func (d *davManager) startDAVListener(in davStartInput, cfg davSavedConfig, prev
 	}}
 	serviceCtx, cancel := context.WithCancel(context.Background())
 	fs.locks = handler.LockSystem
+	reapEmptyCheckpoints(serviceCtx, filepath.Join(fs.spool, "resume"), "")
 	fs.loadPendingUploads()
 	service := &davService{manager: d, fs: fs, handler: handler, username: cfg.Username, salt: cfg.Salt, passwordHash: cfg.PasswordHash}
 	ready := make(chan struct{})

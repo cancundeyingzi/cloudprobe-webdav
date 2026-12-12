@@ -531,28 +531,7 @@ func (d *wopanDAVDrive) Upload(ctx context.Context, parent, name string, f *os.F
 	if e != nil {
 		return davEntry{}, e
 	}
-	return d.verifyUploaded(ctx, parent, name, fi.Size(), fid)
-}
-
-func (d *wopanDAVDrive) verifyUploaded(ctx context.Context, parent, name string, size int64, fid string) (entry davEntry, err error) {
-	// Upload completion must be visible in the real directory, with the expected size.
-	finish := logPhase(ctx, "上传目录核验", d.source(), "核对临时文件名称、大小和 FID")
-	defer func() { finish(err) }()
-	for attempt := 0; attempt < 5; attempt++ {
-		entries, e := d.List(directoryLogContext(ctx), parent)
-		if e != nil {
-			return davEntry{}, e
-		}
-		for _, it := range entries {
-			if it.Name == name && !it.Directory && it.Size == size && (fid == "" || it.FID == fid) {
-				return it, nil
-			}
-		}
-		if e = davWait(ctx, 400*time.Millisecond); e != nil {
-			return davEntry{}, e
-		}
-	}
-	return davEntry{}, errors.New("联通上传接口已返回，但未在目标目录确认到名称、大小一致的文件；未报告上传成功")
+	return d.verifyUploaded(ctx, parent, name, fi.Size(), fid, f)
 }
 
 type wopanPartError struct {
